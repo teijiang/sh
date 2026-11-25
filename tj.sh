@@ -8,7 +8,7 @@
 #ver fix-debian12-13_cve-2026-99999.sh 0.1
 #ver hy2tj.sh 0.2
 #ver benchx.sh 0.1
-#ver clear.sh 0.1
+#ver clear.sh 0.1.1
 #ver fio.sh 0.1
 #ver cpu_stress_test.py 0.1
 #ver tj.sh 0.2
