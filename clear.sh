@@ -271,7 +271,7 @@ clean_node_download_cache() {
 }
 
 clean_go_module_cache() {
-    if ! confirm_yes_default "是否清理 Go 模块下载缓存？"; then
+    if ! confirm_no_default "是否清理 Go 模块下载缓存（已下载的依赖，清理后需重新下载）？"; then
         log "跳过 Go 模块缓存清理"
         return
     fi
@@ -328,7 +328,7 @@ clean_docker() {
 }
 
 clean_build_cache() {
-    if ! confirm_yes_default "是否清理编译缓存（Go、ccache、sccache）？"; then
+    if ! confirm_yes_default "是否清理编译缓存（Go、ccache、sccache，不含 Go 模块下载缓存）？"; then
         log "跳过编译缓存清理"
         return
     fi
