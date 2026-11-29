@@ -1,11 +1,25 @@
 #!/bin/bash
-# VPS 性能快速检测脚本 v0.4
-# by tj 机组(teijiang,远古巨瘦,钻舰队长,鸡贼王，石巨人,牛头人)带领claude、dp3出品
+# VPS 性能快速检测脚本 v0.1.1
+# by tj 机组(teijiang,远古巨瘦,钻舰队长,鸡贼王，石巨人,牛头人)带领claude、gpt出品
 # CPU 项改为 cpubench（Go）。综合指数是五项 ops/s 的几何平均，不是 GB5；拿到对照机器后再校准。
 
-echo -e "\033[1;34m========== 站长 VPS 性能检测 v0.3 ==========\033[0m"
-echo "  磁盘 / CPU / 内存 / 稳定性 / 资源争用"
-echo "  预计约 90 秒；CPU 每项 ${CPU_BENCH_DURATION:-1s}，重复 ${CPU_BENCH_REPS:-3} 次"
+# 仅在交互终端启用颜色，重定向输出及 NO_COLOR 环境下保持纯文本。
+if [[ -t 1 && -z ${NO_COLOR+x} && ${TERM:-} != dumb ]]; then
+    COLOR_TITLE=$'\033[1;36m'
+    COLOR_SECTION=$'\033[1;34m'
+    COLOR_RESULT=$'\033[1;32m'
+    COLOR_RESET=$'\033[0m'
+else
+    COLOR_TITLE='' COLOR_SECTION='' COLOR_RESULT='' COLOR_RESET=''
+fi
+
+section() {
+    printf '\n%s── %s ──%s\n' "$COLOR_SECTION" "$1" "$COLOR_RESET"
+}
+
+printf '%s%s%s\n' "$COLOR_TITLE" '========== 站长 VPS 性能检测 v0.4 ==========' "$COLOR_RESET"
+printf '  检测项目：磁盘 / CPU / 内存 / 稳定性 / 资源争用\n'
+printf '  预计耗时：约 90 秒；CPU 每项 %s，重复 %s 次\n' "${CPU_BENCH_DURATION:-1s}" "${CPU_BENCH_REPS:-3}"
  
 # 全局变量
 declare -gi DISK_IOPS=0
@@ -40,7 +54,7 @@ install_tools() {
     command -v curl &>/dev/null || tools_needed="$tools_needed curl"
     
     if [[ -n "$tools_needed" ]]; then
-        echo "安装必要工具: $tools_needed"
+        echo "  [准备] 安装必要工具:$tools_needed"
         if command -v apt-get &>/dev/null; then
             apt-get update >/dev/null 2>&1
             apt-get install -y $tools_needed >/dev/null 2>&1
@@ -77,14 +91,14 @@ build_cpubench() {
         x86_64|amd64) arch=amd64 ;;
         aarch64|arm64) arch=arm64 ;;
         *)
-            echo "不支持的 CPU 架构: $(uname -m)"
+            echo "  [失败] 不支持的 CPU 架构: $(uname -m)"
             return 1
             ;;
     esac
 
     url="${CPUBENCH_BASE_URL%/}/cpubench-linux-${arch}"
     tmp="${bin}.download.$$"
-    echo "下载 cpubench（Linux ${arch}）: ${url}"
+    echo "  [准备] 下载 cpubench（Linux ${arch}）: ${url}"
     rm -f "$bin" "$tmp"
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL --retry 2 --connect-timeout 20 -o "$tmp" "$url" || {
@@ -129,7 +143,7 @@ build_cpubench() {
 
 # ==================== 虚拟化检测 ====================
 detect_virtualization() {
-    echo -e "\n\033[1;35m━━ 系统信息 ━━\033[0m"
+    section "系统信息"
     
     local virt_type="未知"
     
@@ -173,12 +187,12 @@ detect_virtualization() {
         fi
     fi
     
-    echo "虚拟化技术: $virt_type"
+    echo "  虚拟化技术 : $virt_type"
 }
 
 # ==================== 1. 磁盘IO性能测试 ====================
 test_disk_performance() {
-    echo -e "\n\033[1;34m━━ 磁盘测试 ━━\033[0m"
+    section "磁盘测试"
     local test_file="/tmp/wp_io_test.bin"
     local result_file="/tmp/fio_result.json"
     
@@ -189,7 +203,7 @@ test_disk_performance() {
     rm -f "$test_file" "$result_file" 2>/dev/null
     
     # 建站典型IO密集型模式：4K随机读写 + 64K顺序写
-    echo "测试随机4K读取（数据库查询模式）..."
+    echo "  [测试] 4K 随机读取（数据库查询模式）..."
     if fio --name=wp_db_read --filename="$test_file" --rw=randread --bs=4k \
         --size=200M --runtime=8 --direct=1 --numjobs=4 --group_reporting \
         --output-format=json --output="$result_file" >/dev/null 2>&1; then
@@ -209,7 +223,7 @@ test_disk_performance() {
     [[ "$read_iops" -gt 0 ]] || DISK_READ_OK=0
 
     rm -f "$result_file"
-    echo "测试64K顺序写入（媒体上传模式）..."
+    echo "  [测试] 64K 顺序写入（媒体上传模式）..."
     if fio --name=wp_media_write --filename="$test_file" --rw=write --bs=64k \
         --size=200M --runtime=5 --direct=1 --numjobs=2 --group_reporting \
         --output-format=json --output="$result_file" >/dev/null 2>&1; then
@@ -258,7 +272,7 @@ test_disk_performance() {
 } 	
 # ==================== 2. CPU性能测试 ====================
 test_cpu_performance() {
-    echo -e "\n\033[1;34m━━ CPU 测试 ━━\033[0m"
+    section "CPU 测试"
 
     local cpu_model cpu_mhz physical eff cv go_ver name single multi scale json bench_cpus change_pct
     cpu_model=$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//')
@@ -281,32 +295,32 @@ test_cpu_performance() {
         }
     ' /proc/cpuinfo)
     if [[ "$physical" =~ ^[0-9]+$ && "$physical" -gt 0 && "$physical" -ne "$cores" ]]; then
-        echo "物理核心约: $physical（逻辑核心更多时多半开了超线程，scale 对不齐逻辑核心数是正常的）"
+        echo "  物理核心约 : $physical（超线程可能使扩展比低于逻辑核心数）"
     fi
     echo "  指针追踪内存占用: 约 $((cores * 8)) MB（多核）"
 
     CPU_BENCH_OK=0
     if ! build_cpubench; then
-        echo "CPU 测试程序下载或校验失败，跳过"
+        echo "  [失败] CPU 测试程序下载或校验失败，跳过测试"
         return
     fi
 
     echo "  测试参数: 每项 ${CPU_BENCH_DURATION}，重复 ${CPU_BENCH_REPS} 次取中位数"
     echo "  自定义示例: CPU_BENCH_DURATION=2s CPU_BENCH_REPS=1 bash benchx.sh"
     if ! json=$(/tmp/cpubench -d "$CPU_BENCH_DURATION" -reps "$CPU_BENCH_REPS" -json); then
-        echo "cpubench 运行失败"
+        echo "  [失败] cpubench 运行失败"
         return
     fi
     printf '%s\n' "$json" > /tmp/cpubench_result.json
 
     if ! command -v jq >/dev/null 2>&1 || ! jq -e '.single_geomean > 0' >/dev/null <<<"$json"; then
-        echo "结果解析失败，原始输出在 /tmp/cpubench_result.json"
+        echo "  [失败] 结果解析失败，原始输出：/tmp/cpubench_result.json"
         return
     fi
 
     bench_cpus=$(jq -r '.cpus' <<<"$json")
     if ! [[ "$bench_cpus" =~ ^[1-9][0-9]*$ ]]; then
-        echo "结果缺少有效的 CPU 数量，无法判断测试模式"
+        echo "  [失败] 结果缺少有效的 CPU 数量，无法判断测试模式"
         return
     fi
 
@@ -368,11 +382,11 @@ test_cpu_performance() {
 
 # ==================== 3. 内存带宽测试 ====================
 test_memory_bandwidth() {
-    echo -e "\n\033[1;34m━━ 内存测试 ━━\033[0m"
+    section "内存测试"
     
     MEMORY_BANDWIDTH=0
     
-    echo "内存读写速度测试..."
+    echo "  [测试] 内存写入带宽..."
     if command -v sysbench &>/dev/null; then
         # 使用sysbench测试内存
         if sysbench memory --memory-block-size=1K --memory-total-size=2G \
@@ -388,7 +402,7 @@ test_memory_bandwidth() {
     
     # 备用方法：使用dd测试
     if [[ $MEMORY_BANDWIDTH -eq 0 ]]; then
-        echo "使用dd测试内存速度..."
+        echo "  [备用] 使用 dd 测试内存速度..."
         local temp_file="/dev/shm/memtest.tmp"
         if [[ -d "/dev/shm" ]]; then
             local dd_output dd_result
@@ -396,7 +410,7 @@ test_memory_bandwidth() {
                 dd_result=$(printf '%s\n' "$dd_output" | grep -o '[0-9.]* [MG]B/s' | head -1)
             else
                 dd_result=""
-                echo "dd 内存测试未完成，结果不计入评估"
+                echo "  [失败] dd 内存测试未完成，结果不计入评估"
             fi
             
             if [[ "$dd_result" =~ ^[0-9.]+\ GB/s ]]; then
@@ -415,13 +429,13 @@ test_memory_bandwidth() {
         local mem_gbs=$(awk -v m="$MEMORY_BANDWIDTH" 'BEGIN { printf "%.2f", m / 1024 }')
         echo "  内存带宽: $(format_number "$MEMORY_BANDWIDTH") MB/s (${mem_gbs} GB/s)"
     else
-        echo "内存带宽: 无法检测"
+        echo "  内存带宽: 无法检测"
     fi
 }
 
 # ==================== 4. 中断风暴检测 ====================
 test_interrupt_stability() {
-    echo -e "\n\033[1;34m━━ 稳定性测试 ━━\033[0m"
+    section "稳定性测试"
     
     local before_file="/tmp/interrupts_before"
     local after_file="/tmp/interrupts_after"
@@ -429,7 +443,7 @@ test_interrupt_stability() {
     cat /proc/interrupts > "$before_file" 2>/dev/null
     local before_total=$(awk 'NR>1 && NF>2 {for(i=2;i<=NF-3;i++) if($i~/^[0-9]+$/) sum+=$i} END{print sum+0}' "$before_file")
     
-    echo "运行系统负载测试（5 秒）..."
+    echo "  [测试] 运行系统负载测试（5 秒）..."
     {
         for i in $(seq 1 $(nproc)); do
             timeout 5 bash -c 'x=0; while [ $((x++)) -lt 10000000 ]; do :; done' & 
@@ -443,7 +457,7 @@ test_interrupt_stability() {
     local after_total=$(awk 'NR>1 && NF>2 {for(i=2;i<=NF-3;i++) if($i~/^[0-9]+$/) sum+=$i} END{print sum+0}' "$after_file")
     
     local interrupt_rate=$(( (after_total - before_total) / 5 ))
-    echo "中断频率: $(format_number "$interrupt_rate") 次/秒"
+    echo "  中断频率: $(format_number "$interrupt_rate") 次/秒"
     
     # 分析异常中断
     local critical_irqs=0
@@ -460,7 +474,7 @@ test_interrupt_stability() {
             if [[ -n "$before_count" && -n "$after_count" && "$after_count" -gt "$before_count" ]]; then
                 local diff=$((after_count - before_count))
                 if [[ $diff -gt 2000 ]]; then
-                    echo "⚠️ IRQ $irq 异常活跃: $diff 次中断"
+                    echo "  [警告] IRQ $irq 异常活跃: $diff 次中断"
                     critical_irqs=$((critical_irqs + 1))
                 fi
             fi
@@ -471,20 +485,20 @@ test_interrupt_stability() {
     
     # 稳定性评级
     if [[ $critical_irqs -gt 3 ]]; then
-        echo "🔴 系统不稳定：检测到 $critical_irqs 个异常中断源"
+        echo "  测试结果: 系统不稳定，检测到 $critical_irqs 个异常中断源"
         return 2
     elif [[ $interrupt_rate -gt 100000 ]]; then
-        echo "🟠 系统负载偏高：中断频率 > 10万/秒"
+        echo "  测试结果: 系统负载偏高，中断频率 > 10 万次/秒"
         return 1
     else
-        echo "🟢 系统稳定：中断处理正常"
+        echo "  测试结果: 系统稳定，中断处理正常"
         return 0
     fi
 }
 
 # ==================== 5. 修复的网络延迟测试 ====================
 test_network_latency() {
-    echo -e "\n\033[1;34m[网络测试] CDN和数据库连接延迟\033[0m"
+    section "网络测试"
     
     local targets=("8.8.8.8" "1.1.1.1")
     local total_latency="0"
@@ -516,7 +530,7 @@ test_network_latency() {
 
 # ==================== 6. 超售程度评估 ====================
 assess_overselling() {
-    echo -e "\n\033[1;35m━━ 资源争用评估 ━━\033[0m"
+    section "资源争用评估"
 
     # 最严重的有效指标决定综合等级，低值仅表示风险，不单独证明超售。
     local severity=0 reasons="" missing=0 efficiency_percent steal_level mem_gbs
@@ -626,7 +640,7 @@ assess_overselling() {
         1) oversell_level="轻度资源争用或限制风险" ;;
         *) if (( missing )); then oversell_level="数据不完整，无法确定"; else oversell_level="未发现明显异常"; fi ;;
     esac
-    echo -e "\n\033[1;35m  综合结论: ${oversell_level}\033[0m"
+    printf '\n%s  综合结论: %s%s\n' "$COLOR_TITLE" "$oversell_level" "$COLOR_RESET"
     if [[ -n "$reasons" ]]; then
         echo "  触发指标:"
         printf '%s\n' "$reasons" | tr ';' '\n' | awk 'NF { sub(/^ +/, ""); print "    - " $0 }'
@@ -656,7 +670,7 @@ main() {
     #test_network_latency
     assess_overselling
     
-    echo -e "\n\033[1;32m检测完成！\033[0m"
+    printf '\n%s检测完成。%s\n' "$COLOR_RESULT" "$COLOR_RESET"
 }
 
 # 执行主程序
