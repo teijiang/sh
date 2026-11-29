@@ -1,5 +1,5 @@
 #!/bin/bash
-# 铁酱脚本的入口菜单。
+# 铁酱脚本
 # 用法: curl -fL https://raw.githubusercontent.com/teijiang/sh/main/tj.sh -o tj.sh && bash tj.sh
 # shortcut: 普通菜单不覆盖已有脚本；999 确认后才覆盖。版本只认下面的 #ver，没有写的按最小版本 0.1。
 
@@ -7,7 +7,7 @@
 #ver cker.sh 0.1
 #ver fix-debian12-13_cve-2026-99999.sh 0.1
 #ver hy2tj.sh 0.2
-#ver benchx.sh 0.1
+#ver benchx.sh 0.1.1
 #ver clear.sh 0.1.1
 #ver fio.sh 0.1
 #ver cpu_stress_test.py 0.1
