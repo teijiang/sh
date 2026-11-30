@@ -149,24 +149,26 @@ is_mountable_fs() {
     esac
 }
 
-probe_iops() {
-    local disk=$1 bytes out iops
+probe_kind() {
+    local disk=$1 bytes out iops lat
     bytes=$(blockdev --getsize64 "$disk" 2>/dev/null || echo 0)
     [[ "$bytes" =~ ^[0-9]+$ && bytes -ge $((256 * 1024 * 1024)) ]] || return 1
     out=$(fio --name=kind --filename="$disk" --rw=randread --bs=4k --direct=1 --ioengine=libaio \
-        --iodepth=32 --numjobs=1 --runtime=2 --time_based --size=64M --group_reporting \
+        --iodepth=1 --numjobs=1 --runtime=3 --time_based --size=64M --group_reporting \
         --readonly 2>/dev/null) || return 1
     iops=$(printf '%s\n' "$out" | awk -F'[=,]' '/^ *read:/ { for (i = 1; i <= NF; i++) if ($i ~ /^IOPS/) { print $(i + 1); exit } }')
-    [[ "$iops" =~ ^[0-9]+(\.[0-9]+)?k?$ ]] || return 1
+    lat=$(printf '%s\n' "$out" | awk '/clat \(/ { if (match($0, /avg=([0-9.]+)/, a)) { print a[1]; exit } }')
+    [[ "$iops" =~ ^[0-9]+(\.[0-9]+)?k?$ && "$lat" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
     if [[ "$iops" == *k ]]; then
-        awk -v v="${iops%k}" 'BEGIN { printf "%.0f\n", v * 1000 }'
+        iops=$(awk -v v="${iops%k}" 'BEGIN { printf "%.0f", v * 1000 }')
     else
-        awk -v v="$iops" 'BEGIN { printf "%.0f\n", v }'
+        iops=$(awk -v v="$iops" 'BEGIN { printf "%.0f", v }')
     fi
+    printf '%s %s\n' "$iops" "$lat"
 }
 
 disk_kind() {
-    local disk=$1 base rota model udev_rate iops kind
+    local disk=$1 base rota model udev_rate probe iops lat kind
     [[ -n ${disk_kind_cache[$disk]-} ]] && { printf '%s\n' "${disk_kind_cache[$disk]}"; return 0; }
     base=${disk##*/}
     rota=$(cat "/sys/block/$base/queue/rotational" 2>/dev/null || lsblk -dnro ROTA -- "$disk" 2>/dev/null || true)
@@ -180,9 +182,11 @@ disk_kind() {
     elif [[ "$udev_rate" =~ ^[1-9][0-9]*$ || "$model" == *HDD* ]]; then
         kind=HDD
     elif [[ "$base" == vd* || "$base" == xvd* || "$base" == nbd* || "$base" == rbd* || "$rota" == 1 ]]; then
-        echo "正在用只读测速判断 $disk 的类型..." >&2
-        iops=$(probe_iops "$disk" 2>/dev/null || true)
-        if [[ "$iops" =~ ^[0-9]+$ && iops -ge 3000 ]]; then
+        echo "正在用 4K 只读测速判断 $disk 的类型..." >&2
+        probe=$(probe_kind "$disk" 2>/dev/null || true)
+        iops=${probe%% *}
+        lat=${probe#* }
+        if [[ "$iops" =~ ^[0-9]+$ && "$lat" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v i="$iops" -v l="$lat" 'BEGIN { exit !(i >= 2000 && l < 1000) }'; then
             kind=SSD
         elif [[ "$iops" =~ ^[0-9]+$ ]]; then
             kind=HDD
