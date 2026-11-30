@@ -46,7 +46,7 @@ if ! command -v fio &> /dev/null; then
 fi
 
 # 在文件系统内创建临时文件。空白盘只有在确认后才会分区并格式化为 ext4。
-TEST_SIZE="100M"
+TEST_SIZE="200M"
 RUNTIME="10"
 TEST_DIR=""
 TEST_FILE=""
@@ -147,6 +147,27 @@ is_mountable_fs() {
         ""|swap|LVM2_member|linux_raid_member|crypto_LUKS|iso9660|squashfs|zfs_member) return 1 ;;
         *) return 0 ;;
     esac
+}
+
+disk_kind() {
+    local disk=$1 base rota model udev_rate
+    base=${disk##*/}
+    rota=$(cat "/sys/block/$base/queue/rotational" 2>/dev/null || lsblk -dnro ROTA -- "$disk" 2>/dev/null || true)
+    model=$(lsblk -dnro MODEL -- "$disk" 2>/dev/null | tr '[:lower:]' '[:upper:]')
+    udev_rate=""
+    if command -v udevadm >/dev/null; then
+        udev_rate=$(udevadm info --query=property --name "$disk" 2>/dev/null | awk -F= '$1 == "ID_ATA_ROTATION_RATE_RPM" { print $2; exit }')
+    fi
+    if [[ "$rota" == 0 || "$udev_rate" == 0 || "$base" == nvme* || "$base" == mmcblk* || "$base" == pmem* || "$model" == *SSD* || "$model" == *NVME* || "$model" == *FLASH* ]]; then
+        printf '%s\n' SSD
+    elif [[ "$base" == vd* || "$base" == xvd* || "$base" == vda || "$base" == nbd* || "$base" == rbd* ]]; then
+        # 虚拟机通常无法从客户机获知宿主机后端究竟是 SSD 还是 HDD。
+        printf '%s\n' VIRTUAL
+    elif [[ "$rota" == 1 || "$udev_rate" =~ ^[1-9][0-9]*$ ]]; then
+        printf '%s\n' HDD
+    else
+        printf '%s\n' UNKNOWN
+    fi
 }
 
 root_disk() {
@@ -500,9 +521,8 @@ confirm_mounts() {
     echo "以下硬盘未挂载，可自动挂载已有文件系统后测试："
     for index in "${!pool[@]}"; do
         disk=${pool[$index]}
-        rotational=$(cat "/sys/block/${disk##*/}/queue/rotational" 2>/dev/null || echo 1)
-        [[ "$rotational" == 0 ]] && disk_kind="SSD" || disk_kind="HDD"
-        printf '  %d) %-12s %-8s %-4s 设备: %s  文件系统: %s\n' \
+        disk_kind=$(disk_kind "$disk")
+        printf '  %d) %-12s %-8s %-7s 设备: %s  文件系统: %s\n' \
             "$((index + 1))" "$disk" "${dev_size[$disk]}" "$disk_kind" "${disk_mount_source[$disk]}" "${disk_mount_fstype[$disk]}"
     done
     if [[ ! -t 0 ]]; then
@@ -622,9 +642,8 @@ if (( ${#requested[@]} == 0 )); then
     echo "可测试的硬盘："
     for index in "${!ready[@]}"; do
         disk=${ready[$index]}
-        rotational=$(cat "/sys/block/${disk##*/}/queue/rotational" 2>/dev/null || echo 1)
-        [[ "$rotational" == 0 ]] && disk_kind="SSD" || disk_kind="HDD"
-        printf '  %d) %-12s %-8s %-4s 挂载点: %-12s 可用: %s KB  %s\n' \
+        disk_kind=$(disk_kind "$disk")
+        printf '  %d) %-12s %-8s %-7s 挂载点: %-12s 可用: %s KB  %s\n' \
             "$((index + 1))" "$disk" "${dev_size[$disk]}" "$disk_kind" "${disk_mount[$disk]}" "${disk_free[$disk]}" "${dev_model[$disk]}"
     done
     echo "输入编号（多个用空格分隔，all 为全部已挂载硬盘，回车跳过）："
@@ -693,21 +712,21 @@ run_disk_test() {
     echo "测试方式: 临时文件（不写裸设备，结束后删除）"
     df -Pk -- "$mount" | awk 'NR==1 || NR==2'
     echo "正在准备测试环境..."
-    rotational=$(cat "/sys/block/${device##*/}/queue/rotational" 2>/dev/null || echo 1)
-    [[ "$rotational" == 0 || "$rotational" == 1 ]] || rotational=1
+    disk_kind=$(disk_kind "$device")
     free_kb=$(df -Pk -- "$mount" 2>/dev/null | awk 'NR==2 { print $4 }')
-    if [[ "$rotational" == 0 && "$free_kb" =~ ^[0-9]+$ && free_kb -ge 6291456 ]]; then
+    if [[ "$disk_kind" == SSD && "$free_kb" =~ ^[0-9]+$ && free_kb -ge 6291456 ]]; then
         TEST_SIZE=4G
-    elif [[ "$rotational" == 0 && "$free_kb" =~ ^[0-9]+$ && free_kb -ge 2097152 ]]; then
+    elif [[ "$disk_kind" == SSD && "$free_kb" =~ ^[0-9]+$ && free_kb -ge 2097152 ]]; then
         TEST_SIZE=1G
     else
-        TEST_SIZE=100M
+        TEST_SIZE=200M
     fi
-    if [[ "$rotational" == 1 ]]; then
-        echo "测试文件: ${TEST_SIZE}；内核标记为机械盘，不使用 SSD 大文件。direct I/O，结束后 fsync。"
-    else
-        echo "测试文件: ${TEST_SIZE}；内核标记为非机械盘。direct I/O，结束后 fsync，用更大文件降低缓存影响。"
-    fi
+    case "$disk_kind" in
+        SSD) echo "测试文件: ${TEST_SIZE}；识别为 SSD。direct I/O，结束后 fsync，用更大文件降低缓存影响。" ;;
+        HDD) echo "测试文件: ${TEST_SIZE}；识别为 HDD。direct I/O，结束后 fsync。" ;;
+        VIRTUAL) echo "测试文件: ${TEST_SIZE}；这是虚拟盘，客户机无法可靠判断宿主机是 SSD 还是 HDD。direct I/O，结束后 fsync。" ;;
+        *) echo "测试文件: ${TEST_SIZE}；无法可靠判断盘类型，按基础大小测试。direct I/O，结束后 fsync。" ;;
+    esac
     if ! fio --name=prepare --filename="$TEST_FILE" --size="$TEST_SIZE" --bs=1M --iodepth=1 --direct=1 --rw=write --ioengine=sync --numjobs=1 --group_reporting --end_fsync=1 --time_based=0 > /dev/null 2>&1; then
         echo "错误: 测试文件准备失败，请检查剩余空间、权限和 direct I/O 支持。" >&2
         finish_test "$device"
