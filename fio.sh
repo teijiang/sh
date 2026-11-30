@@ -156,7 +156,6 @@ probe_kind() {
     out=$(fio --name=kind --filename="$disk" --rw=randread --bs=4k --direct=1 --ioengine=libaio \
         --iodepth=32 --numjobs=1 --runtime=2 --time_based --size=100% --norandommap --randrepeat=0 \
         --random_generator=tausworthe64 --group_reporting --readonly 2>/dev/null) || return 1
-    printf '%s\n' "$out" | awk '/^ *read:|IOPS=|BW=|clat percentiles|50\.00th=|99\.00th=|avg=/' >/dev/tty
     iops=$(printf '%s\n' "$out" | awk '/^ *read:/ { if (match($0, /IOPS=[0-9.]+k?/)) { print substr($0, RSTART + 5, RLENGTH - 5); exit } }')
     bw=$(printf '%s\n' "$out" | awk '/^ *read:/ { if (match($0, /BW=[0-9.]+[KMGT]?iB\/s/)) { value = substr($0, RSTART + 3, RLENGTH - 3); sub(/iB\/s/, "", value); print value; exit } }')
     lat=$(printf '%s\n' "$out" | awk '/clat percentiles \(usec\)/ { unit="us"; next } /clat percentiles \(nsec\)/ { unit="ns"; next } /clat percentiles \(msec\)/ { unit="ms"; next } unit && index($0, "50.00th=") { line=$0; sub(/.*50\.00th=\[ */, "", line); sub(/\].*/, "", line); gsub(/ /, "", line); print line, unit; exit }')
