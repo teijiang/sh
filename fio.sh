@@ -1074,25 +1074,24 @@ if [ "$USE_SIMULATION" = true ]; then
     total_1m="1.96 GB/s (1.9k)"
 else
     # 实际测试
-    echo "正在测试 4k 混合读写..."
-    result_4k=$(run_simple_test "4k" "randrw") || { finish_test "$device"; return 1; }
-    echo "  4k 混合读写: $result_4k"
-    echo
-    
-    echo "正在测试 64k 混合读写..."
-    result_64k=$(run_simple_test "64k" "randrw") || { finish_test "$device"; return 1; }
-    echo "  64k 混合读写: $result_64k"
-    echo
-    
-    echo "正在测试 512k 混合读写..."
-    result_512k=$(run_simple_test "512k" "randrw") || { finish_test "$device"; return 1; }
-    echo "  512k 混合读写: $result_512k"
-    echo
-    
-    echo "正在测试 1m 混合读写..."
-    result_1m=$(run_simple_test "1m" "randrw") || { finish_test "$device"; return 1; }
-    echo "  1m 混合读写: $result_1m"
-    echo
+    for block_size in 4k 64k 512k 1m; do
+        echo "正在重写测试文件，避免 ${block_size} 命中前一项留下的缓存..."
+        rm -f -- "$TEST_FILE"
+        if [[ -w /proc/sys/vm/drop_caches ]]; then
+            sync
+            echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+        fi
+        if ! fio --name=prepare --filename="$TEST_FILE" --size="$TEST_SIZE" --bs=1M --iodepth=1 --direct=1 --rw=write --ioengine=sync --numjobs=1 --group_reporting --end_fsync=1 --time_based=0 > /dev/null 2>&1; then
+            echo "错误: ${block_size} 测试文件准备失败。" >&2
+            finish_test "$device"
+            return 1
+        fi
+        echo "正在测试 ${block_size} 混合读写..."
+        result=$(run_simple_test "$block_size" "randrw") || { finish_test "$device"; return 1; }
+        printf -v "result_${block_size}" '%s' "$result"
+        echo "  ${block_size} 混合读写: $result"
+        echo
+    done
 fi
 
 # 输出格式化结果
