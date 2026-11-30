@@ -156,7 +156,7 @@ probe_kind() {
     out=$(fio --name=kind --filename="$disk" --rw=randread --bs=4k --direct=1 --ioengine=libaio \
         --iodepth=32 --numjobs=1 --runtime=3 --time_based --size=128M --group_reporting \
         --readonly 2>/dev/null) || return 1
-    printf '%s\n' "$out" | awk '/^ *read:|IOPS=|BW=|clat percentiles|50\.00th=|99\.00th=|avg=/' >&2
+    printf '%s\n' "$out" | awk '/^ *read:|IOPS=|BW=|clat percentiles|50\.00th=|99\.00th=|avg=/' >/dev/tty
     iops=$(printf '%s\n' "$out" | awk -F'[=,]' '/^ *read:/ { for (i = 1; i <= NF; i++) if ($i ~ /^IOPS/) { print $(i + 1); exit } }')
     bw=$(printf '%s\n' "$out" | awk -F'[=,(]' '/^ *read:/ { for (i = 1; i <= NF; i++) if ($i ~ /^BW/) { print $(i + 1); exit } }')
     lat=$(printf '%s\n' "$out" | awk '/clat percentiles \(usec\)/ { unit="us"; next } /clat percentiles \(nsec\)/ { unit="ns"; next } /clat percentiles \(msec\)/ { unit="ms"; next } unit && /50\.00th=/ { if (match($0, /50\.00th=\[ *([0-9.]+)/, a)) { print a[1], unit; exit } }')
@@ -185,14 +185,14 @@ disk_kind() {
     elif [[ "$udev_rate" =~ ^[1-9][0-9]*$ || "$model" == *HDD* ]]; then
         kind=HDD
     else
-        echo "正在用 4K 只读测速判断 $disk 的类型..." >&2
+        echo "正在用 4K 只读测速判断 $disk 的类型..." >/dev/tty
         probe=$(probe_kind "$disk" || true)
         iops=${probe%% *}
         lat=${probe#* }
         lat=${lat%% *}
         bw=${probe##* }
         if [[ "$iops" =~ ^[0-9]+$ && "$lat" =~ ^[0-9]+$ ]]; then
-            echo "  $disk  4K随机读: ${iops} IOPS，带宽: ${bw:-未知}，中位延迟: ${lat} 微秒" >&2
+            echo "  $disk  4K随机读: ${iops} IOPS，带宽: ${bw:-未知}，中位延迟: ${lat} 微秒" >/dev/tty
             if (( iops >= 2000 && lat < 1000 )); then
                 kind=SSD
             else
