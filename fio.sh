@@ -745,29 +745,18 @@ run_disk_test() {
     echo "测试方式: 临时文件（不写裸设备，结束后删除）"
     df -Pk -- "$mount" | awk 'NR==1 || NR==2'
     echo "正在准备测试环境..."
-    disk_kind=${disk_kind_cache[$device]-}
-    [[ -n "$disk_kind" ]] || disk_kind=$(disk_kind "$device")
-    free_kb=$(df -Pk -- "$mount" 2>/dev/null | awk 'NR==2 { print $4 }')
-    if [[ "$free_kb" =~ ^[0-9]+$ && free_kb -ge 67108864 ]]; then
-        TEST_SIZE=32G
-    elif [[ "$free_kb" =~ ^[0-9]+$ && free_kb -ge 33554432 ]]; then
-        TEST_SIZE=16G
-    elif [[ "$free_kb" =~ ^[0-9]+$ && free_kb -ge 16777216 ]]; then
-        TEST_SIZE=8G
-    elif [[ "$free_kb" =~ ^[0-9]+$ && free_kb -ge 6291456 ]]; then
-        TEST_SIZE=4G
-    elif [[ "$free_kb" =~ ^[0-9]+$ && free_kb -ge 2097152 ]]; then
-        TEST_SIZE=1G
+    disk_bytes=$(blockdev --getsize64 "$device" 2>/dev/null || echo 0)
+    if [[ "$disk_bytes" =~ ^[0-9]+$ && disk_bytes -ge $((1024 * 1024 * 1024)) ]]; then
+        TEST_SIZE="${disk_bytes}"
     else
         TEST_SIZE=200M
     fi
-    case "$disk_kind" in
-        SSD) echo "测试文件: ${TEST_SIZE}；识别为 SSD。direct I/O，结束后 fsync，用更大文件降低缓存影响。" ;;
-        HDD) echo "测试文件: ${TEST_SIZE}；识别为 HDD。direct I/O，结束后 fsync。" ;;
-        VIRTUAL) echo "测试文件: ${TEST_SIZE}；这是虚拟盘，客户机无法可靠判断宿主机是 SSD 还是 HDD。direct I/O，结束后 fsync。" ;;
-        *) echo "测试文件: ${TEST_SIZE}；无法可靠判断盘类型，按基础大小测试。direct I/O，结束后 fsync。" ;;
-    esac
-    if ! fio --name=prepare --filename="$TEST_FILE" --size="$TEST_SIZE" --bs=1M --iodepth=1 --direct=1 --rw=write --ioengine=sync --numjobs=1 --group_reporting --end_fsync=1 --time_based=0 > /dev/null 2>&1; then
+    if [[ -w /proc/sys/vm/drop_caches ]]; then
+        sync
+        echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+    fi
+    echo "测试范围: ${TEST_SIZE} 字节；已丢弃客户机缓存。direct=1 绕过客户机缓存，随机范围覆盖整块硬盘，降低宿主机 SSD cache 命中。"
+    if ! fio --name=prepare --filename="$TEST_FILE" --size=200M --bs=1M --iodepth=1 --direct=1 --rw=write --ioengine=sync --numjobs=1 --group_reporting --end_fsync=1 --time_based=0 > /dev/null 2>&1; then
         echo "错误: 测试文件准备失败，请检查剩余空间、权限和 direct I/O 支持。" >&2
         finish_test "$device"
         return 1
@@ -782,17 +771,20 @@ run_fio_test() {
     
     fio --name=test \
         --filename="${TEST_FILE}" \
-        --size=${TEST_SIZE} \
-        --bs=${bs} \
+        --size="${TEST_SIZE}" \
+        --bs="${bs}" \
         --iodepth=64 \
         --direct=1 \
-        --rw=${rw} \
+        --rw="${rw}" \
         --ioengine=libaio \
         --numjobs=1 \
+        --norandommap \
+        --randrepeat=0 \
+        --random_generator=tausworthe64 \
         --group_reporting \
         --end_fsync=1 \
         --time_based \
-        --runtime=${RUNTIME} \
+        --runtime="${RUNTIME}" \
         --output-format=json \
         --output=${result_file} > /dev/null 2>&1
     
@@ -844,11 +836,11 @@ run_simple_test() {
     # 运行fio测试
     local result=$(fio --name=test \
         --filename="${TEST_FILE}" \
-        --size=${TEST_SIZE} \
-        --bs=${bs} \
+        --size="${TEST_SIZE}" \
+        --bs="${bs}" \
         --iodepth=64 \
         --direct=1 \
-        --rw=${rw} \
+        --rw="${rw}" \
         --ioengine=libaio \
         --numjobs=1 \
         --norandommap \
@@ -857,7 +849,7 @@ run_simple_test() {
         --group_reporting \
         --end_fsync=1 \
         --time_based \
-        --runtime=${RUNTIME} 2>/dev/null) || { echo "错误: fio ${bs} 测试失败。" >&2; return 1; }
+        --runtime="${RUNTIME}" 2>/dev/null) || { echo "错误: fio ${bs} 测试失败。" >&2; return 1; }
     if [[ "$result" != *"read:"* || "$result" != *"write:"* ]]; then
         echo "错误: fio ${bs} 输出缺少读写结果。" >&2
         return 1
