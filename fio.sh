@@ -690,9 +690,7 @@ run_disk_test() {
     df -Pk -- "$mount" | awk 'NR==1 || NR==2'
     echo "正在准备测试环境..."
     rotational=$(cat "/sys/block/${device##*/}/queue/rotational" 2>/dev/null || echo 1)
-    case ${device##*/} in
-        nvme*|vd*|xvd*|mmcblk*|rbd*|nbd*) rotational=0 ;;
-    esac
+    [[ "$rotational" == 0 || "$rotational" == 1 ]] || rotational=1
     free_kb=$(df -Pk -- "$mount" 2>/dev/null | awk 'NR==2 { print $4 }')
     if [[ "$rotational" == 0 && "$free_kb" =~ ^[0-9]+$ && free_kb -ge 6291456 ]]; then
         TEST_SIZE=4G
@@ -701,7 +699,11 @@ run_disk_test() {
     else
         TEST_SIZE=100M
     fi
-    echo "测试文件: ${TEST_SIZE}；direct I/O，结束后 fsync。SSD 使用更大文件，避免只测到缓存。"
+    if [[ "$rotational" == 1 ]]; then
+        echo "测试文件: ${TEST_SIZE}；内核标记为机械盘，不使用 SSD 大文件。direct I/O，结束后 fsync。"
+    else
+        echo "测试文件: ${TEST_SIZE}；内核标记为非机械盘。direct I/O，结束后 fsync，用更大文件降低缓存影响。"
+    fi
     if ! fio --name=prepare --filename="$TEST_FILE" --size="$TEST_SIZE" --bs=1M --iodepth=1 --direct=1 --rw=write --ioengine=sync --numjobs=1 --group_reporting --end_fsync=1 --time_based=0 > /dev/null 2>&1; then
         echo "错误: 测试文件准备失败，请检查剩余空间、权限和 direct I/O 支持。" >&2
         finish_test "$device"
