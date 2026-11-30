@@ -647,29 +647,6 @@ confirm_formats() {
     done
 }
 
-echo "选择测试文件大小："
-echo "  1) 200M"
-echo "  2) 500M"
-echo "  3) 1G"
-echo "  4) 4G"
-if [[ -t 0 ]]; then
-    read -r -p "输入编号（直接回车默认 200M）: " size_choice || exit 1
-else
-    size_choice=1
-fi
-case "$size_choice" in
-    ""|1) TEST_SIZE=200M ;;
-    2) TEST_SIZE=500M ;;
-    3) TEST_SIZE=1G ;;
-    4) TEST_SIZE=4G ;;
-    *)
-        echo "错误: 无效的测试文件大小编号 $size_choice" >&2
-        exit 1
-        ;;
-esac
-echo "本次测试文件: $TEST_SIZE"
-echo
-
 ready=()
 for disk in "${disk_names[@]}"; do
     [[ -z ${disk_issue[$disk]} ]] && ready+=("$disk")
@@ -757,6 +734,29 @@ if (( ${#selected_devices[@]} == 0 )); then
     echo "没有要测试的硬盘。"
     exit 0
 fi
+
+echo
+echo "选择测试文件大小："
+echo "  1) 200M"
+echo "  2) 500M"
+echo "  3) 1G"
+echo "  4) 4G"
+if [[ -t 0 ]]; then
+    read -r -p "输入编号（直接回车默认 200M）: " size_choice || exit 1
+else
+    size_choice=1
+fi
+case "$size_choice" in
+    ""|1) TEST_SIZE=200M ;;
+    2) TEST_SIZE=500M ;;
+    3) TEST_SIZE=1G ;;
+    4) TEST_SIZE=4G ;;
+    *)
+        echo "错误: 无效的测试文件大小编号 $size_choice" >&2
+        exit 1
+        ;;
+esac
+echo "本次测试文件: $TEST_SIZE"
 
 run_disk_test() {
     local device=$1 mount=$2
