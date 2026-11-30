@@ -1075,7 +1075,6 @@ if [ "$USE_SIMULATION" = true ]; then
 else
     # 实际测试
     for block_size in 4k 64k 512k 1m; do
-        echo "正在重写测试文件，避免 ${block_size} 命中前一项留下的缓存..."
         rm -f -- "$TEST_FILE"
         if [[ -w /proc/sys/vm/drop_caches ]]; then
             sync
@@ -1086,11 +1085,8 @@ else
             finish_test "$device"
             return 1
         fi
-        echo "正在测试 ${block_size} 混合读写..."
         result=$(run_simple_test "$block_size" "randrw") || { finish_test "$device"; return 1; }
         printf -v "result_${block_size}" '%s' "$result"
-        echo "  ${block_size} 混合读写: $result"
-        echo
     done
 fi
 
