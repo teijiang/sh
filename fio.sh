@@ -86,6 +86,7 @@ while (( $# )); do
         --help|-h)
             echo "用法: $0 [/dev/vda ...|all]"
             echo "自动识别整块硬盘。已有文件系统可挂载后测试；空白盘可在确认后分区、格式化并挂载。测试后默认保持挂载。"
+            echo "测试文件可选 200M、500M、1G、4G。"
             exit 0
             ;;
         all) requested+=(all) ;;
@@ -734,6 +735,28 @@ if (( ${#selected_devices[@]} == 0 )); then
     exit 0
 fi
 
+echo "选择测试文件大小："
+echo "  1) 200M"
+echo "  2) 500M"
+echo "  3) 1G"
+echo "  4) 4G"
+if [[ -t 0 ]]; then
+    read -r -p "输入编号（直接回车默认 200M）: " size_choice || exit 1
+else
+    size_choice=1
+fi
+case "$size_choice" in
+    ""|1) TEST_SIZE=200M ;;
+    2) TEST_SIZE=500M ;;
+    3) TEST_SIZE=1G ;;
+    4) TEST_SIZE=4G ;;
+    *)
+        echo "错误: 无效的测试文件大小编号 $size_choice" >&2
+        exit 1
+        ;;
+esac
+echo "本次测试文件: $TEST_SIZE"
+
 run_disk_test() {
     local device=$1 mount=$2
     cleanup
@@ -745,12 +768,11 @@ run_disk_test() {
     echo "测试方式: 临时文件（不写裸设备，结束后删除）"
     df -Pk -- "$mount" | awk 'NR==1 || NR==2'
     echo "正在准备测试环境..."
-    TEST_SIZE=200M
     if [[ -w /proc/sys/vm/drop_caches ]]; then
         sync
         echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
     fi
-    echo "测试文件: 200M；只读写临时文件，不改动硬盘原有数据。direct=1 绕过客户机缓存。"
+    echo "测试文件: ${TEST_SIZE}；只读写临时文件，不改动硬盘原有数据。direct=1 绕过客户机缓存。"
     if ! fio --name=prepare --filename="$TEST_FILE" --size="$TEST_SIZE" --bs=1M --iodepth=1 --direct=1 --rw=write --ioengine=sync --numjobs=1 --group_reporting --end_fsync=1 --time_based=0 > /dev/null 2>&1; then
         echo "错误: 测试文件准备失败，请检查剩余空间、权限和 direct I/O 支持。" >&2
         finish_test "$device"
