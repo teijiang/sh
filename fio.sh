@@ -748,9 +748,15 @@ run_disk_test() {
     disk_kind=${disk_kind_cache[$device]-}
     [[ -n "$disk_kind" ]] || disk_kind=$(disk_kind "$device")
     free_kb=$(df -Pk -- "$mount" 2>/dev/null | awk 'NR==2 { print $4 }')
-    if [[ "$disk_kind" == SSD && "$free_kb" =~ ^[0-9]+$ && free_kb -ge 6291456 ]]; then
+    if [[ "$free_kb" =~ ^[0-9]+$ && free_kb -ge 67108864 ]]; then
+        TEST_SIZE=32G
+    elif [[ "$free_kb" =~ ^[0-9]+$ && free_kb -ge 33554432 ]]; then
+        TEST_SIZE=16G
+    elif [[ "$free_kb" =~ ^[0-9]+$ && free_kb -ge 16777216 ]]; then
+        TEST_SIZE=8G
+    elif [[ "$free_kb" =~ ^[0-9]+$ && free_kb -ge 6291456 ]]; then
         TEST_SIZE=4G
-    elif [[ "$disk_kind" == SSD && "$free_kb" =~ ^[0-9]+$ && free_kb -ge 2097152 ]]; then
+    elif [[ "$free_kb" =~ ^[0-9]+$ && free_kb -ge 2097152 ]]; then
         TEST_SIZE=1G
     else
         TEST_SIZE=200M
@@ -845,6 +851,9 @@ run_simple_test() {
         --rw=${rw} \
         --ioengine=libaio \
         --numjobs=1 \
+        --norandommap \
+        --randrepeat=0 \
+        --random_generator=tausworthe64 \
         --group_reporting \
         --end_fsync=1 \
         --time_based \
@@ -908,7 +917,7 @@ format_performance() {
                 bw="${speed_mb} MB/s"
             fi
         else
-            bw=$(echo "$bw" | sed 's/B\/s/ MB\/s/')
+            bw=$(echo "$bw" | sed -E 's/([KMGT]?)B\/s/ \1B\/s/')
         fi
     fi
     
