@@ -745,18 +745,13 @@ run_disk_test() {
     echo "测试方式: 临时文件（不写裸设备，结束后删除）"
     df -Pk -- "$mount" | awk 'NR==1 || NR==2'
     echo "正在准备测试环境..."
-    disk_bytes=$(blockdev --getsize64 "$device" 2>/dev/null || echo 0)
-    if [[ "$disk_bytes" =~ ^[0-9]+$ && disk_bytes -ge $((1024 * 1024 * 1024)) ]]; then
-        TEST_SIZE="${disk_bytes}"
-    else
-        TEST_SIZE=200M
-    fi
+    TEST_SIZE=200M
     if [[ -w /proc/sys/vm/drop_caches ]]; then
         sync
         echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
     fi
-    echo "测试范围: ${TEST_SIZE} 字节；已丢弃客户机缓存。direct=1 绕过客户机缓存，随机范围覆盖整块硬盘，降低宿主机 SSD cache 命中。"
-    if ! fio --name=prepare --filename="$TEST_FILE" --size=200M --bs=1M --iodepth=1 --direct=1 --rw=write --ioengine=sync --numjobs=1 --group_reporting --end_fsync=1 --time_based=0 > /dev/null 2>&1; then
+    echo "测试文件: 200M；只读写临时文件，不改动硬盘原有数据。direct=1 绕过客户机缓存。"
+    if ! fio --name=prepare --filename="$TEST_FILE" --size="$TEST_SIZE" --bs=1M --iodepth=1 --direct=1 --rw=write --ioengine=sync --numjobs=1 --group_reporting --end_fsync=1 --time_based=0 > /dev/null 2>&1; then
         echo "错误: 测试文件准备失败，请检查剩余空间、权限和 direct I/O 支持。" >&2
         finish_test "$device"
         return 1
