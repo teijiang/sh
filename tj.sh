@@ -9,7 +9,7 @@
 #ver hy2tj.sh 0.2
 #ver benchx.sh 0.1.1
 #ver clear.sh 0.1.1
-#ver fio.sh 0.1
+#ver fio.sh 0.1.1
 #ver cpu_stress_test.py 0.1
 #ver tj.sh 0.2
 MIN_VER=0.1
