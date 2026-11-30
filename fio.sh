@@ -229,30 +229,45 @@ mount_disk() {
         echo "错误: 找不到可挂载的文件系统设备，跳过 $disk" >&2
         return 1
     fi
-    if awk -v s="$source" '$1 == s { found = 1 } END { exit found ? 0 : 1 }' /proc/mounts; then
-        echo "错误: $source 已挂载，跳过 $disk" >&2
-        return 1
-    fi
     mp="/mnt/${disk##*/}"
-    mkdir -p -- "$mp" || return 1
-    if awk -v p="$mp" '$2 == p { found = 1 } END { exit found ? 0 : 1 }' /proc/mounts; then
-        echo "错误: 挂载点 $mp 已被占用，跳过 $disk" >&2
-        return 1
+    existing=$(awk -v s="$source" '$1 == s { print $2; exit }' /proc/mounts)
+    if [[ -n "$existing" && "$existing" != "$mp" ]]; then
+        echo "检测到 $source 已挂在 $existing，改挂到 $mp"
+        if umount -- "$existing"; then
+            existing=""
+        else
+            echo "无法改挂，本次直接使用 $existing"
+            mp="$existing"
+        fi
     fi
-    if [[ -n $(ls -A -- "$mp" 2>/dev/null) ]]; then
-        echo "错误: 挂载点 $mp 非空，跳过 $disk" >&2
-        return 1
-    fi
-    echo "正在挂载 $source（${disk_mount_fstype[$disk]}）到 $mp"
-    if ! mount -- "$source" "$mp"; then
-        rmdir -- "$mp" 2>/dev/null || true
-        echo "错误: 挂载失败，跳过 $disk" >&2
-        return 1
+    if [[ -z "$existing" ]]; then
+        mkdir -p -- "$mp" || return 1
+        if awk -v p="$mp" '$2 == p { found = 1 } END { exit found ? 0 : 1 }' /proc/mounts; then
+            echo "错误: 挂载点 $mp 已被其他设备占用，跳过 $disk" >&2
+            return 1
+        fi
+        if [[ -n $(ls -A -- "$mp" 2>/dev/null) ]]; then
+            echo "错误: 挂载点 $mp 非空，跳过 $disk" >&2
+            return 1
+        fi
+        echo "正在挂载 $source（${disk_mount_fstype[$disk]}）到 $mp"
+        if ! mount -- "$source" "$mp"; then
+            rmdir -- "$mp" 2>/dev/null || true
+            echo "错误: 挂载失败，跳过 $disk" >&2
+            return 1
+        fi
+    else
+        echo "已识别 $source 的挂载点 $mp"
     fi
     auto_mount_points+=("$mp")
     disk_mounted_by_us["$disk"]=1
     disk_mount["$disk"]=$mp
-    free_kb=$(df -Pk -- "$mp" 2>/dev/null | awk 'NR==2 { print $4 }')
+    free_kb=""
+    for _ in 1 2 3 4 5; do
+        free_kb=$(df -Pk -- "$mp" 2>/dev/null | awk 'NR==2 { print $4 }')
+        [[ "$free_kb" =~ ^[0-9]+$ && free_kb -ge 204800 ]] && break
+        sleep 1
+    done
     if [[ ! "$free_kb" =~ ^[0-9]+$ || free_kb -lt 204800 ]]; then
         echo "错误: $disk 挂载后可用空间不足 200MB，跳过测试。" >&2
         finish_test "$disk"
@@ -260,6 +275,7 @@ mount_disk() {
     fi
     disk_free["$disk"]=$free_kb
     unset 'disk_issue[$disk]'
+    echo "已识别 $disk：${disk_mount_fstype[$disk]} 挂载在 $mp，加入本次测试"
     return 0
 }
 
@@ -336,9 +352,17 @@ format_disk() {
             echo "错误: 分区失败，跳过 $disk" >&2
             return 1
         fi
-        command -v udevadm >/dev/null && udevadm settle || sleep 2
-        part=$(lsblk -lnpo NAME,TYPE "$disk" | awk '$2 == "part" { print $1; exit }')
-        if [[ -z "$part" || ! -b "$part" ]]; then
+        part=""
+        for _ in 1 2 3 4 5 6 7 8; do
+            command -v blockdev >/dev/null && blockdev --rereadpt "$disk" 2>/dev/null || true
+            command -v partprobe >/dev/null && partprobe "$disk" 2>/dev/null || true
+            command -v udevadm >/dev/null && udevadm settle || sleep 1
+            part=$(lsblk -lnpo NAME,TYPE "$disk" | awk '$2 == "part" { print $1; exit }')
+            [[ -n "$part" && -b "$part" ]] && break
+            part=""
+            sleep 1
+        done
+        if [[ -z "$part" ]]; then
             echo "错误: 未找到新建分区，跳过 $disk" >&2
             return 1
         fi
@@ -350,7 +374,11 @@ format_disk() {
         echo "错误: 格式化失败，跳过 $disk" >&2
         return 1
     fi
-    command -v udevadm >/dev/null && udevadm settle || true
+    for _ in 1 2 3 4 5 6 7 8; do
+        command -v udevadm >/dev/null && udevadm settle || true
+        [[ $(blkid -s TYPE -o value "$part" 2>/dev/null || true) == ext4 ]] && break
+        sleep 1
+    done
     disk_mount_source["$disk"]=$part
     disk_mount_fstype["$disk"]=ext4
     mount_disk "$disk"
@@ -582,6 +610,13 @@ if (( ${#requested[@]} == 0 )); then
             exit 0
         fi
     else
+    if (( ${#selected_devices[@]} )); then
+        echo "刚刚挂载的硬盘已识别，本次会直接测试："
+        for disk in "${selected_devices[@]}"; do
+            printf '  %s  挂载点: %s\n' "$disk" "${disk_mount[$disk]}"
+        done
+        echo
+    fi
     echo "可测试的硬盘："
     for index in "${!ready[@]}"; do
         disk=${ready[$index]}
@@ -591,7 +626,7 @@ if (( ${#requested[@]} == 0 )); then
     echo "输入编号（多个用空格分隔，all 为全部已挂载硬盘，回车跳过）："
     read -r -a choices || exit 1
     if (( ${#choices[@]} == 0 )); then
-        echo "已跳过已挂载硬盘。"
+        echo "已跳过上面的硬盘；刚刚自动挂载的硬盘仍会测试。"
     else
     for choice in "${choices[@]}"; do
         if [[ "$choice" == all ]]; then
@@ -654,7 +689,20 @@ run_disk_test() {
     echo "测试方式: 临时文件（不写裸设备，结束后删除）"
     df -Pk -- "$mount" | awk 'NR==1 || NR==2'
     echo "正在准备测试环境..."
-    if ! fio --name=prepare --filename="$TEST_FILE" --size="$TEST_SIZE" --bs=1M --iodepth=1 --direct=1 --rw=write --ioengine=sync --numjobs=1 --group_reporting --time_based=0 > /dev/null 2>&1; then
+    rotational=$(cat "/sys/block/${device##*/}/queue/rotational" 2>/dev/null || echo 1)
+    case ${device##*/} in
+        nvme*|vd*|xvd*|mmcblk*|rbd*|nbd*) rotational=0 ;;
+    esac
+    free_kb=$(df -Pk -- "$mount" 2>/dev/null | awk 'NR==2 { print $4 }')
+    if [[ "$rotational" == 0 && "$free_kb" =~ ^[0-9]+$ && free_kb -ge 6291456 ]]; then
+        TEST_SIZE=4G
+    elif [[ "$rotational" == 0 && "$free_kb" =~ ^[0-9]+$ && free_kb -ge 2097152 ]]; then
+        TEST_SIZE=1G
+    else
+        TEST_SIZE=100M
+    fi
+    echo "测试文件: ${TEST_SIZE}；direct I/O，结束后 fsync。SSD 使用更大文件，避免只测到缓存。"
+    if ! fio --name=prepare --filename="$TEST_FILE" --size="$TEST_SIZE" --bs=1M --iodepth=1 --direct=1 --rw=write --ioengine=sync --numjobs=1 --group_reporting --end_fsync=1 --time_based=0 > /dev/null 2>&1; then
         echo "错误: 测试文件准备失败，请检查剩余空间、权限和 direct I/O 支持。" >&2
         finish_test "$device"
         return 1
@@ -677,6 +725,7 @@ run_fio_test() {
         --ioengine=libaio \
         --numjobs=1 \
         --group_reporting \
+        --end_fsync=1 \
         --time_based \
         --runtime=${RUNTIME} \
         --output-format=json \
@@ -738,6 +787,7 @@ run_simple_test() {
         --ioengine=libaio \
         --numjobs=1 \
         --group_reporting \
+        --end_fsync=1 \
         --time_based \
         --runtime=${RUNTIME} 2>/dev/null) || { echo "错误: fio ${bs} 测试失败。" >&2; return 1; }
     if [[ "$result" != *"read:"* || "$result" != *"write:"* ]]; then
