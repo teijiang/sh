@@ -45,23 +45,80 @@ if ! command -v fio &> /dev/null; then
     fi
 fi
 
-# 设置测试参数
-TEST_FILE="/tmp/fio_test_file"
+# 只在已挂载的文件系统内创建临时文件，不直接写入块设备。
 TEST_SIZE="100M"
 RUNTIME="10"
-
-# 清理函数
+TEST_DIR=""
 cleanup() {
-    rm -f ${TEST_FILE}
-    exit 0
+    if [[ -n "$TEST_DIR" && -d "$TEST_DIR" ]]; then
+        rm -rf -- "$TEST_DIR"
+        TEST_DIR=""
+    fi
 }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# 捕获退出信号
-trap cleanup EXIT INT TERM
+if ! command -v bc &> /dev/null; then
+    echo "错误: 需要 bc 才能计算测试结果，请先安装 bc。" >&2
+    exit 1
+fi
 
-# 创建测试文件
-echo "正在准备测试环境..."
-fio --name=prepare --filename=${TEST_FILE} --size=${TEST_SIZE} --bs=1M --iodepth=1 --direct=1 --rw=write --ioengine=sync --numjobs=1 --group_reporting --time_based=0 > /dev/null 2>&1
+selected_dirs=()
+if (( $# )); then
+    selected_dirs=("$@")
+elif [[ -t 0 ]]; then
+    mount_dirs=()
+    echo "可选的本地文件系统："
+    while read -r device blocks used available capacity mount; do
+        [[ "$device" == Filesystem || -z "$mount" ]] && continue
+        mount_dirs+=("$mount")
+        printf '  %d) %s  挂载点: %s  可用: %s KB\n' "${#mount_dirs[@]}" "$device" "$mount" "$available"
+    done < <(df -Pk -l 2>/dev/null)
+    if (( ${#mount_dirs[@]} == 0 )); then
+        echo "错误: 未发现可选的本地文件系统，请通过参数指定测试目录。" >&2
+        exit 1
+    fi
+    echo "输入编号（多个用空格分隔，all 为全部，回车默认 /tmp）："
+    read -r -a choices || exit 1
+    if (( ${#choices[@]} == 0 )); then
+        selected_dirs=(/tmp)
+    elif [[ ${#choices[@]} -eq 1 && ${choices[0]} == all ]]; then
+        selected_dirs=("${mount_dirs[@]}")
+    else
+        for choice in "${choices[@]}"; do
+            if [[ ! "$choice" =~ ^[1-9][0-9]*$ ]] || (( ${#choice} > 6 )) || (( choice > ${#mount_dirs[@]} )); then
+                echo "错误: 无效编号 $choice" >&2
+                exit 1
+            fi
+            selected_dirs+=("${mount_dirs[choice-1]}")
+        done
+    fi
+else
+    selected_dirs=(/tmp)
+    echo "非交互模式：默认测试 /tmp；可传入一个或多个已挂载目录。"
+fi
+
+for dir in "${selected_dirs[@]}"; do
+    if [[ ! -d "$dir" || ! -w "$dir" ]]; then
+        echo "错误: 测试目录不存在或不可写: $dir" >&2
+        exit 1
+    fi
+done
+
+run_disk_test() {
+    local dir=$1
+    TEST_DIR=$(mktemp -d -- "${dir%/}/.fio-test.XXXXXXXX") || return 1
+    TEST_FILE="$TEST_DIR/data"
+    echo
+    echo "正在测试目录: $dir"
+    df -Pk -- "$dir" | tail -n 1
+    echo "正在准备测试环境..."
+    if ! fio --name=prepare --filename="$TEST_FILE" --size="$TEST_SIZE" --bs=1M --iodepth=1 --direct=1 --rw=write --ioengine=sync --numjobs=1 --group_reporting --time_based=0 > /dev/null 2>&1; then
+        echo "错误: 测试文件准备失败，请检查剩余空间、权限和 direct I/O 支持。" >&2
+        cleanup
+        return 1
+    fi
 
 # 函数：运行fio测试并解析结果
 run_fio_test() {
@@ -70,7 +127,7 @@ run_fio_test() {
     local result_file="/tmp/fio_result_${bs}_${rw}.json"
     
     fio --name=test \
-        --filename=${TEST_FILE} \
+        --filename="${TEST_FILE}" \
         --size=${TEST_SIZE} \
         --bs=${bs} \
         --iodepth=64 \
@@ -131,7 +188,7 @@ run_simple_test() {
     
     # 运行fio测试
     local result=$(fio --name=test \
-        --filename=${TEST_FILE} \
+        --filename="${TEST_FILE}" \
         --size=${TEST_SIZE} \
         --bs=${bs} \
         --iodepth=64 \
@@ -141,7 +198,11 @@ run_simple_test() {
         --numjobs=1 \
         --group_reporting \
         --time_based \
-        --runtime=${RUNTIME} 2>/dev/null)
+        --runtime=${RUNTIME} 2>/dev/null) || { echo "错误: fio ${bs} 测试失败。" >&2; return 1; }
+    if [[ "$result" != *"read:"* || "$result" != *"write:"* ]]; then
+        echo "错误: fio ${bs} 输出缺少读写结果。" >&2
+        return 1
+    fi
     
     if [ "$rw" = "randrw" ]; then
         # 混合读写模式，提取读写分别的性能
@@ -345,22 +406,22 @@ if [ "$USE_SIMULATION" = true ]; then
 else
     # 实际测试
     echo "正在测试 4k 混合读写..."
-    result_4k=$(run_simple_test "4k" "randrw")
+    result_4k=$(run_simple_test "4k" "randrw") || { cleanup; return 1; }
     echo "  4k 混合读写: $result_4k"
     echo
     
     echo "正在测试 64k 混合读写..."
-    result_64k=$(run_simple_test "64k" "randrw")
+    result_64k=$(run_simple_test "64k" "randrw") || { cleanup; return 1; }
     echo "  64k 混合读写: $result_64k"
     echo
     
     echo "正在测试 512k 混合读写..."
-    result_512k=$(run_simple_test "512k" "randrw")
+    result_512k=$(run_simple_test "512k" "randrw") || { cleanup; return 1; }
     echo "  512k 混合读写: $result_512k"
     echo
     
     echo "正在测试 1m 混合读写..."
-    result_1m=$(run_simple_test "1m" "randrw")
+    result_1m=$(run_simple_test "1m" "randrw") || { cleanup; return 1; }
     echo "  1m 混合读写: $result_1m"
     echo
 fi
@@ -481,3 +542,11 @@ echo "Total      | $(printf "%-20s" "$total_512k") | $(printf "%-20s" "$total_1m
 echo
 echo "测试完成！"
 echo "注意：测试结果会因硬件配置、系统负载等因素而有所不同"
+cleanup
+}
+
+status=0
+for dir in "${selected_dirs[@]}"; do
+    run_disk_test "$dir" || status=1
+done
+exit "$status"
