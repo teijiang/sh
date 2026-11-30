@@ -158,8 +158,8 @@ probe_kind() {
         --readonly 2>/dev/null) || return 1
     printf '%s\n' "$out" | awk '/^ *read:|IOPS=|BW=|clat percentiles|50\.00th=|99\.00th=|avg=/' >/dev/tty
     iops=$(printf '%s\n' "$out" | awk -F'[=,]' '/^ *read:/ { for (i = 1; i <= NF; i++) if ($i ~ /^IOPS/) { print $(i + 1); exit } }')
-    bw=$(printf '%s\n' "$out" | awk -F'[=,(]' '/^ *read:/ { for (i = 1; i <= NF; i++) if ($i ~ /^BW/) { print $(i + 1); exit } }')
-    lat=$(printf '%s\n' "$out" | awk '/clat percentiles \(usec\)/ { unit="us"; next } /clat percentiles \(nsec\)/ { unit="ns"; next } /clat percentiles \(msec\)/ { unit="ms"; next } unit && /50\.00th=/ { if (match($0, /50\.00th=\[ *([0-9.]+)/, a)) { print a[1], unit; exit } }')
+    bw=$(printf '%s\n' "$out" | awk -F'[=,(]' '/^ *read:/ { for (i = 1; i <= NF; i++) if ($i ~ /^BW/) { gsub(/iB\/s/, "", $(i + 1)); print $(i + 1); exit } }')
+    lat=$(printf '%s\n' "$out" | awk '/clat percentiles \(usec\)/ { unit="us"; next } /clat percentiles \(nsec\)/ { unit="ns"; next } /clat percentiles \(msec\)/ { unit="ms"; next } unit && /50\.00th=/ { line=$0; sub(/.*50\.00th=\[ */, "", line); sub(/\].*/, "", line); print line, unit; exit }')
     [[ "$iops" =~ ^[0-9]+(\.[0-9]+)?k?$ && "$lat" =~ ^[0-9.]+\ (us|ns|ms)$ ]] || return 1
     if [[ "$iops" == *k ]]; then
         iops=$(awk -v v="${iops%k}" 'BEGIN { printf "%.0f", v * 1000 }')
