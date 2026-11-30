@@ -154,8 +154,8 @@ probe_kind() {
     bytes=$(blockdev --getsize64 "$disk" 2>/dev/null || echo 0)
     [[ "$bytes" =~ ^[0-9]+$ && bytes -ge $((256 * 1024 * 1024)) ]] || return 1
     out=$(fio --name=kind --filename="$disk" --rw=randread --bs=4k --direct=1 --ioengine=libaio \
-        --iodepth=32 --numjobs=1 --runtime=3 --time_based --size=128M --group_reporting \
-        --readonly 2>/dev/null) || return 1
+        --iodepth=32 --numjobs=1 --runtime=2 --time_based --size=100% --norandommap --randrepeat=0 \
+        --random_generator=tausworthe64 --group_reporting --readonly 2>/dev/null) || return 1
     printf '%s\n' "$out" | awk '/^ *read:|IOPS=|BW=|clat percentiles|50\.00th=|99\.00th=|avg=/' >/dev/tty
     iops=$(printf '%s\n' "$out" | awk -F'[=,]' '/^ *read:/ { for (i = 1; i <= NF; i++) if ($i ~ /^IOPS/) { print $(i + 1); exit } }')
     bw=$(printf '%s\n' "$out" | awk -F'[=,(]' '/^ *read:/ { for (i = 1; i <= NF; i++) if ($i ~ /^BW/) { gsub(/iB\/s/, "", $(i + 1)); print $(i + 1); exit } }')
