@@ -150,13 +150,15 @@ is_mountable_fs() {
 }
 
 probe_kind() {
-    local disk=$1 bytes out iops lat
+    local disk=$1 bytes out iops bw lat
     bytes=$(blockdev --getsize64 "$disk" 2>/dev/null || echo 0)
     [[ "$bytes" =~ ^[0-9]+$ && bytes -ge $((256 * 1024 * 1024)) ]] || return 1
     out=$(fio --name=kind --filename="$disk" --rw=randread --bs=4k --direct=1 --ioengine=libaio \
         --iodepth=32 --numjobs=1 --runtime=3 --time_based --size=128M --group_reporting \
         --readonly 2>/dev/null) || return 1
+    printf '%s\n' "$out" | awk '/^ *read:|IOPS=|BW=|clat percentiles|50\.00th=|99\.00th=|avg=/' >&2
     iops=$(printf '%s\n' "$out" | awk -F'[=,]' '/^ *read:/ { for (i = 1; i <= NF; i++) if ($i ~ /^IOPS/) { print $(i + 1); exit } }')
+    bw=$(printf '%s\n' "$out" | awk -F'[=,(]' '/^ *read:/ { for (i = 1; i <= NF; i++) if ($i ~ /^BW/) { print $(i + 1); exit } }')
     lat=$(printf '%s\n' "$out" | awk '/clat percentiles \(usec\)/ { unit="us"; next } /clat percentiles \(nsec\)/ { unit="ns"; next } /clat percentiles \(msec\)/ { unit="ms"; next } unit && /50\.00th=/ { if (match($0, /50\.00th=\[ *([0-9.]+)/, a)) { print a[1], unit; exit } }')
     [[ "$iops" =~ ^[0-9]+(\.[0-9]+)?k?$ && "$lat" =~ ^[0-9.]+\ (us|ns|ms)$ ]] || return 1
     if [[ "$iops" == *k ]]; then
@@ -165,11 +167,11 @@ probe_kind() {
         iops=$(awk -v v="$iops" 'BEGIN { printf "%.0f", v }')
     fi
     lat=$(awk -v v="${lat% *}" -v u="${lat#* }" 'BEGIN { if (u == "ns") v /= 1000; else if (u == "ms") v *= 1000; printf "%.0f", v }')
-    printf '%s %s\n' "$iops" "$lat"
+    printf '%s %s %s\n' "$iops" "$lat" "$bw"
 }
 
 disk_kind() {
-    local disk=$1 base rota model udev_rate probe iops lat kind
+    local disk=$1 base rota model udev_rate probe iops lat bw kind
     [[ -n ${disk_kind_cache[$disk]-} ]] && { printf '%s\n' "${disk_kind_cache[$disk]}"; return 0; }
     base=${disk##*/}
     rota=$(cat "/sys/block/$base/queue/rotational" 2>/dev/null || lsblk -dnro ROTA -- "$disk" 2>/dev/null || true)
@@ -187,9 +189,11 @@ disk_kind() {
         probe=$(probe_kind "$disk" || true)
         iops=${probe%% *}
         lat=${probe#* }
+        lat=${lat%% *}
+        bw=${probe##* }
         if [[ "$iops" =~ ^[0-9]+$ && "$lat" =~ ^[0-9]+$ ]]; then
-            echo "  $disk  4K随机读: ${iops} IOPS，中位延迟: ${lat} 微秒" >&2
-            if (( iops >= 1500 && lat < 1000 )); then
+            echo "  $disk  4K随机读: ${iops} IOPS，带宽: ${bw:-未知}，中位延迟: ${lat} 微秒" >&2
+            if (( iops >= 2000 && lat < 1000 )); then
                 kind=SSD
             else
                 kind=HDD
