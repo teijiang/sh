@@ -76,7 +76,7 @@ fi
 declare -A dev_type=() dev_size=() dev_model=() dev_fstype=() dev_mount=() dev_parent=() dev_parttype=()
 declare -A disk_mount=() disk_free=() disk_issue=() disk_fs_notes=() disk_mount_list=()
 declare -A disk_mount_source=() disk_mount_fstype=() disk_mount_bytes=() disk_mounted_by_us=() dev_bytes=()
-declare -A disk_blank_part=() disk_blank_bytes=()
+declare -A disk_blank_part=() disk_blank_bytes=() disk_kind_cache=()
 disk_names=()
 requested=()
 selected_devices=()
@@ -149,8 +149,25 @@ is_mountable_fs() {
     esac
 }
 
+probe_iops() {
+    local disk=$1 bytes out iops
+    bytes=$(blockdev --getsize64 "$disk" 2>/dev/null || echo 0)
+    [[ "$bytes" =~ ^[0-9]+$ && bytes -ge $((256 * 1024 * 1024)) ]] || return 1
+    out=$(fio --name=kind --filename="$disk" --rw=randread --bs=4k --direct=1 --ioengine=libaio \
+        --iodepth=32 --numjobs=1 --runtime=2 --time_based --size=64M --group_reporting \
+        --readonly 2>/dev/null) || return 1
+    iops=$(printf '%s\n' "$out" | awk -F'[=,]' '/^ *read:/ { for (i = 1; i <= NF; i++) if ($i ~ /^IOPS/) { print $(i + 1); exit } }')
+    [[ "$iops" =~ ^[0-9]+(\.[0-9]+)?k?$ ]] || return 1
+    if [[ "$iops" == *k ]]; then
+        awk -v v="${iops%k}" 'BEGIN { printf "%.0f\n", v * 1000 }'
+    else
+        awk -v v="$iops" 'BEGIN { printf "%.0f\n", v }'
+    fi
+}
+
 disk_kind() {
-    local disk=$1 base rota model udev_rate
+    local disk=$1 base rota model udev_rate iops kind
+    [[ -n ${disk_kind_cache[$disk]-} ]] && { printf '%s\n' "${disk_kind_cache[$disk]}"; return 0; }
     base=${disk##*/}
     rota=$(cat "/sys/block/$base/queue/rotational" 2>/dev/null || lsblk -dnro ROTA -- "$disk" 2>/dev/null || true)
     model=$(lsblk -dnro MODEL -- "$disk" 2>/dev/null | tr '[:lower:]' '[:upper:]')
@@ -159,15 +176,26 @@ disk_kind() {
         udev_rate=$(udevadm info --query=property --name "$disk" 2>/dev/null | awk -F= '$1 == "ID_ATA_ROTATION_RATE_RPM" { print $2; exit }')
     fi
     if [[ "$rota" == 0 || "$udev_rate" == 0 || "$base" == nvme* || "$base" == mmcblk* || "$base" == pmem* || "$model" == *SSD* || "$model" == *NVME* || "$model" == *FLASH* ]]; then
-        printf '%s\n' SSD
-    elif [[ "$base" == vd* || "$base" == xvd* || "$base" == vda || "$base" == nbd* || "$base" == rbd* ]]; then
-        # 虚拟机通常无法从客户机获知宿主机后端究竟是 SSD 还是 HDD。
-        printf '%s\n' VIRTUAL
-    elif [[ "$rota" == 1 || "$udev_rate" =~ ^[1-9][0-9]*$ ]]; then
-        printf '%s\n' HDD
+        kind=SSD
+    elif [[ "$udev_rate" =~ ^[1-9][0-9]*$ || "$model" == *HDD* ]]; then
+        kind=HDD
+    elif [[ "$base" == vd* || "$base" == xvd* || "$base" == nbd* || "$base" == rbd* || "$rota" == 1 ]]; then
+        echo "正在用只读测速判断 $disk 的类型..." >&2
+        iops=$(probe_iops "$disk" 2>/dev/null || true)
+        if [[ "$iops" =~ ^[0-9]+$ && iops -ge 3000 ]]; then
+            kind=SSD
+        elif [[ "$iops" =~ ^[0-9]+$ ]]; then
+            kind=HDD
+        elif [[ "$rota" == 1 ]]; then
+            kind=HDD
+        else
+            kind=UNKNOWN
+        fi
     else
-        printf '%s\n' UNKNOWN
+        kind=UNKNOWN
     fi
+    disk_kind_cache["$disk"]=$kind
+    printf '%s\n' "$kind"
 }
 
 root_disk() {
