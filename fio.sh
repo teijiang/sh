@@ -154,16 +154,17 @@ probe_kind() {
     bytes=$(blockdev --getsize64 "$disk" 2>/dev/null || echo 0)
     [[ "$bytes" =~ ^[0-9]+$ && bytes -ge $((256 * 1024 * 1024)) ]] || return 1
     out=$(fio --name=kind --filename="$disk" --rw=randread --bs=4k --direct=1 --ioengine=libaio \
-        --iodepth=1 --numjobs=1 --runtime=3 --time_based --size=64M --group_reporting \
+        --iodepth=32 --numjobs=1 --runtime=3 --time_based --size=128M --group_reporting \
         --readonly 2>/dev/null) || return 1
     iops=$(printf '%s\n' "$out" | awk -F'[=,]' '/^ *read:/ { for (i = 1; i <= NF; i++) if ($i ~ /^IOPS/) { print $(i + 1); exit } }')
-    lat=$(printf '%s\n' "$out" | awk '/clat \(/ { if (match($0, /avg=([0-9.]+)/, a)) { print a[1]; exit } }')
-    [[ "$iops" =~ ^[0-9]+(\.[0-9]+)?k?$ && "$lat" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
+    lat=$(printf '%s\n' "$out" | awk '/clat percentiles \(usec\)/ { unit="us"; next } /clat percentiles \(nsec\)/ { unit="ns"; next } /clat percentiles \(msec\)/ { unit="ms"; next } unit && /50\.00th=/ { if (match($0, /50\.00th=\[ *([0-9.]+)/, a)) { print a[1], unit; exit } }')
+    [[ "$iops" =~ ^[0-9]+(\.[0-9]+)?k?$ && "$lat" =~ ^[0-9.]+\ (us|ns|ms)$ ]] || return 1
     if [[ "$iops" == *k ]]; then
         iops=$(awk -v v="${iops%k}" 'BEGIN { printf "%.0f", v * 1000 }')
     else
         iops=$(awk -v v="$iops" 'BEGIN { printf "%.0f", v }')
     fi
+    lat=$(awk -v v="${lat% *}" -v u="${lat#* }" 'BEGIN { if (u == "ns") v /= 1000; else if (u == "ms") v *= 1000; printf "%.0f", v }')
     printf '%s %s\n' "$iops" "$lat"
 }
 
@@ -177,26 +178,29 @@ disk_kind() {
     if command -v udevadm >/dev/null; then
         udev_rate=$(udevadm info --query=property --name "$disk" 2>/dev/null | awk -F= '$1 == "ID_ATA_ROTATION_RATE_RPM" { print $2; exit }')
     fi
-    if [[ "$rota" == 0 || "$udev_rate" == 0 || "$base" == nvme* || "$base" == mmcblk* || "$base" == pmem* || "$model" == *SSD* || "$model" == *NVME* || "$model" == *FLASH* ]]; then
+    if [[ "$base" == nvme* || "$base" == mmcblk* || "$base" == pmem* || "$udev_rate" == 0 || "$model" == *SSD* || "$model" == *NVME* || "$model" == *FLASH* ]]; then
         kind=SSD
     elif [[ "$udev_rate" =~ ^[1-9][0-9]*$ || "$model" == *HDD* ]]; then
         kind=HDD
-    elif [[ "$base" == vd* || "$base" == xvd* || "$base" == nbd* || "$base" == rbd* || "$rota" == 1 ]]; then
+    else
         echo "正在用 4K 只读测速判断 $disk 的类型..." >&2
-        probe=$(probe_kind "$disk" 2>/dev/null || true)
+        probe=$(probe_kind "$disk" || true)
         iops=${probe%% *}
         lat=${probe#* }
-        if [[ "$iops" =~ ^[0-9]+$ && "$lat" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v i="$iops" -v l="$lat" 'BEGIN { exit !(i >= 2000 && l < 1000) }'; then
+        if [[ "$iops" =~ ^[0-9]+$ && "$lat" =~ ^[0-9]+$ ]]; then
+            echo "  $disk  4K随机读: ${iops} IOPS，中位延迟: ${lat} 微秒" >&2
+            if (( iops >= 1500 && lat < 1000 )); then
+                kind=SSD
+            else
+                kind=HDD
+            fi
+        elif [[ "$rota" == 0 ]]; then
             kind=SSD
-        elif [[ "$iops" =~ ^[0-9]+$ ]]; then
-            kind=HDD
         elif [[ "$rota" == 1 ]]; then
             kind=HDD
         else
             kind=UNKNOWN
         fi
-    else
-        kind=UNKNOWN
     fi
     disk_kind_cache["$disk"]=$kind
     printf '%s\n' "$kind"
