@@ -500,8 +500,10 @@ confirm_mounts() {
     echo "以下硬盘未挂载，可自动挂载已有文件系统后测试："
     for index in "${!pool[@]}"; do
         disk=${pool[$index]}
-        printf '  %d) %-12s %-8s 设备: %s  文件系统: %s\n' \
-            "$((index + 1))" "$disk" "${dev_size[$disk]}" "${disk_mount_source[$disk]}" "${disk_mount_fstype[$disk]}"
+        rotational=$(cat "/sys/block/${disk##*/}/queue/rotational" 2>/dev/null || echo 1)
+        [[ "$rotational" == 0 ]] && disk_kind="SSD" || disk_kind="HDD"
+        printf '  %d) %-12s %-8s %-4s 设备: %s  文件系统: %s\n' \
+            "$((index + 1))" "$disk" "${dev_size[$disk]}" "$disk_kind" "${disk_mount_source[$disk]}" "${disk_mount_fstype[$disk]}"
     done
     if [[ ! -t 0 ]]; then
         echo "非交互模式不自动挂载，已跳过以上硬盘。"
@@ -620,8 +622,10 @@ if (( ${#requested[@]} == 0 )); then
     echo "可测试的硬盘："
     for index in "${!ready[@]}"; do
         disk=${ready[$index]}
-        printf '  %d) %-12s %-8s 挂载点: %-12s 可用: %s KB  %s\n' \
-            "$((index + 1))" "$disk" "${dev_size[$disk]}" "${disk_mount[$disk]}" "${disk_free[$disk]}" "${dev_model[$disk]}"
+        rotational=$(cat "/sys/block/${disk##*/}/queue/rotational" 2>/dev/null || echo 1)
+        [[ "$rotational" == 0 ]] && disk_kind="SSD" || disk_kind="HDD"
+        printf '  %d) %-12s %-8s %-4s 挂载点: %-12s 可用: %s KB  %s\n' \
+            "$((index + 1))" "$disk" "${dev_size[$disk]}" "$disk_kind" "${disk_mount[$disk]}" "${disk_free[$disk]}" "${dev_model[$disk]}"
     done
     echo "输入编号（多个用空格分隔，all 为全部已挂载硬盘，回车跳过）："
     read -r -a choices || exit 1
