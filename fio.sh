@@ -45,15 +45,20 @@ if ! command -v fio &> /dev/null; then
     fi
 fi
 
-# 只在已挂载的文件系统内创建临时文件，不直接写入块设备。
+# 在文件系统内创建临时文件。空白盘只有在确认后才会分区并格式化为 ext4。
 TEST_SIZE="100M"
 RUNTIME="10"
 TEST_DIR=""
+TEST_FILE=""
+auto_mount_points=()
 cleanup() {
     if [[ -n "$TEST_DIR" && -d "$TEST_DIR" ]]; then
         rm -rf -- "$TEST_DIR"
         TEST_DIR=""
     fi
+}
+finish_test() {
+    cleanup
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -63,62 +68,598 @@ if ! command -v bc &> /dev/null; then
     echo "错误: 需要 bc 才能计算测试结果，请先安装 bc。" >&2
     exit 1
 fi
-
-selected_dirs=()
-if (( $# )); then
-    selected_dirs=("$@")
-elif [[ -t 0 ]]; then
-    mount_dirs=()
-    echo "可选的本地文件系统："
-    while read -r device blocks used available capacity mount; do
-        [[ "$device" == Filesystem || -z "$mount" ]] && continue
-        mount_dirs+=("$mount")
-        printf '  %d) %s  挂载点: %s  可用: %s KB\n' "${#mount_dirs[@]}" "$device" "$mount" "$available"
-    done < <(df -Pk -l 2>/dev/null)
-    if (( ${#mount_dirs[@]} == 0 )); then
-        echo "错误: 未发现可选的本地文件系统，请通过参数指定测试目录。" >&2
-        exit 1
-    fi
-    echo "输入编号（多个用空格分隔，all 为全部，回车默认 /tmp）："
-    read -r -a choices || exit 1
-    if (( ${#choices[@]} == 0 )); then
-        selected_dirs=(/tmp)
-    elif [[ ${#choices[@]} -eq 1 && ${choices[0]} == all ]]; then
-        selected_dirs=("${mount_dirs[@]}")
-    else
-        for choice in "${choices[@]}"; do
-            if [[ ! "$choice" =~ ^[1-9][0-9]*$ ]] || (( ${#choice} > 6 )) || (( choice > ${#mount_dirs[@]} )); then
-                echo "错误: 无效编号 $choice" >&2
-                exit 1
-            fi
-            selected_dirs+=("${mount_dirs[choice-1]}")
-        done
-    fi
-else
-    selected_dirs=(/tmp)
-    echo "非交互模式：默认测试 /tmp；可传入一个或多个已挂载目录。"
+if ! command -v lsblk &> /dev/null; then
+    echo "错误: 需要 lsblk 才能识别硬盘。" >&2
+    exit 1
 fi
 
-for dir in "${selected_dirs[@]}"; do
-    if [[ ! -d "$dir" || ! -w "$dir" ]]; then
-        echo "错误: 测试目录不存在或不可写: $dir" >&2
-        exit 1
+declare -A dev_type=() dev_size=() dev_model=() dev_fstype=() dev_mount=() dev_parent=() dev_parttype=()
+declare -A disk_mount=() disk_free=() disk_issue=() disk_fs_notes=() disk_mount_list=()
+declare -A disk_mount_source=() disk_mount_fstype=() disk_mount_bytes=() disk_mounted_by_us=() dev_bytes=()
+declare -A disk_blank_part=() disk_blank_bytes=()
+disk_names=()
+requested=()
+selected_devices=()
+
+while (( $# )); do
+    case "$1" in
+        --help|-h)
+            echo "用法: $0 [/dev/vda ...|all]"
+            echo "自动识别整块硬盘。已有文件系统可挂载后测试；空白盘可在确认后分区、格式化并挂载。测试后默认保持挂载。"
+            exit 0
+            ;;
+        all) requested+=(all) ;;
+        /*) requested+=("$1") ;;
+        *)
+            echo "错误: 参数必须是整块硬盘路径，例如 /dev/vdb: $1" >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+
+while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    name="" type="" size="" fstype="" mount="" pkname="" model="" parttype=""
+    while [[ "$line" == *=* ]]; do
+        key=${line%%=*}
+        line=${line#*=}
+        [[ ${line:0:1} == '"' ]] || break
+        line=${line:1}
+        value=${line%%'"'*}
+        line=${line#*'"'}
+        line=${line#"${line%%[![:space:]]*}"}
+        case "$key" in
+            NAME) name=$value ;;
+            TYPE) type=$value ;;
+            SIZE) size=$value ;;
+            FSTYPE) fstype=$value ;;
+            MOUNTPOINT) mount=$value ;;
+            PKNAME) pkname=$value ;;
+            MODEL) model=$value ;;
+            PARTTYPE) parttype=$value ;;
+        esac
+    done
+    [[ -z "$name" || -z "$type" ]] && continue
+    dev_type["$name"]=$type
+    dev_size["$name"]=$size
+    dev_model["$name"]=$model
+    dev_fstype["$name"]=$fstype
+    dev_mount["$name"]=$mount
+    dev_parttype["$name"]=$parttype
+    if [[ -n "$pkname" ]]; then
+        [[ "$pkname" != /* ]] && pkname="/dev/$pkname"
+        dev_parent["$name"]=$pkname
+    fi
+    if [[ "$type" == disk ]]; then
+        case "$name" in
+            /dev/loop*|/dev/zram*|/dev/ram*|/dev/fd*|/dev/sr*) ;;
+            *) disk_names+=("$name") ;;
+        esac
+    fi
+done < <(lsblk -Ppo NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,PKNAME,MODEL,PARTTYPE 2>/dev/null)
+while read -r name bytes; do
+    [[ "$bytes" =~ ^[0-9]+$ ]] && dev_bytes["$name"]=$bytes
+done < <(lsblk -bnpo NAME,SIZE 2>/dev/null)
+
+is_mountable_fs() {
+    case "$1" in
+        ""|swap|LVM2_member|linux_raid_member|crypto_LUKS|iso9660|squashfs|zfs_member) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+root_disk() {
+    local node=$1 hops=0 parent
+    while (( hops++ < 20 )); do
+        parent=${dev_parent[$node]}
+        [[ -z "$parent" ]] && break
+        node=$parent
+    done
+    [[ ${dev_type[$node]} == disk ]] && printf '%s\n' "$node"
+}
+
+for node in "${!dev_type[@]}"; do
+    root=$(root_disk "$node")
+    [[ -z "$root" ]] && continue
+    fs=${dev_fstype[$node]}
+    if [[ -n "$fs" && "$fs" != swap ]]; then
+        disk_fs_notes["$root"]+="${disk_fs_notes[$root]:+, }${node}:${fs}"
+    fi
+    if [[ -n ${dev_mount[$node]} && ${dev_mount[$node]} != "[SWAP]" && -d ${dev_mount[$node]} ]]; then
+        disk_mount_list["$root"]+=$'\n'"${dev_mount[$node]}"
+    elif is_mountable_fs "$fs" && [[ -b "$node" ]]; then
+        bytes=${dev_bytes[$node]:-0}
+        if [[ -z ${disk_mount_source[$root]} || bytes -gt ${disk_mount_bytes[$root]:-0} ]]; then
+            disk_mount_source["$root"]=$node
+            disk_mount_fstype["$root"]=$fs
+            disk_mount_bytes["$root"]=$bytes
+        fi
+    elif [[ -z "$fs" && ${dev_type[$node]} == part && -b "$node" ]]; then
+        case ${dev_parttype[$node]} in
+            0x5|0xf|0x85|0x15|0x1f|0x82|0x8e|0xfd|0xef) ;;
+            *)
+                bytes=${dev_bytes[$node]:-0}
+                if [[ -z ${disk_blank_part[$root]} || bytes -gt ${disk_blank_bytes[$root]:-0} ]]; then
+                    disk_blank_part["$root"]=$node
+                    disk_blank_bytes["$root"]=$bytes
+                fi
+                ;;
+        esac
     fi
 done
 
+for disk in "${disk_names[@]}"; do
+    best="" best_kb=-1
+    IFS=$'\n'
+    for mount in ${disk_mount_list[$disk]}; do
+        [[ -z "$mount" || ! -d "$mount" || ! -w "$mount" ]] && continue
+        free_kb=$(df -Pk -- "$mount" 2>/dev/null | awk 'NR==2 { print $4 }')
+        [[ "$free_kb" =~ ^[0-9]+$ ]] || continue
+        if (( free_kb > best_kb )); then
+            best=$mount
+            best_kb=$free_kb
+        fi
+    done
+    unset IFS
+    if [[ -n "$best" && "$best_kb" -ge 204800 ]]; then
+        disk_mount["$disk"]=$best
+        disk_free["$disk"]=$best_kb
+    elif [[ -n "$best" ]]; then
+        disk_issue["$disk"]="挂载点 ${best} 可用空间不足 200MB"
+    elif [[ -n ${disk_fs_notes[$disk]} ]]; then
+        disk_issue["$disk"]="未正确挂载（文件系统: ${disk_fs_notes[$disk]}）"
+    else
+        disk_issue["$disk"]="未正确挂载（没有可用文件系统挂载点）"
+    fi
+done
+
+if (( ${#disk_names[@]} == 0 )); then
+    echo "错误: 未识别到硬盘。" >&2
+    exit 1
+fi
+mount_disk() {
+    local disk=$1 source mp free_kb
+    source=${disk_mount_source[$disk]}
+    if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+        echo "错误: 自动挂载需要 root 权限，跳过 $disk" >&2
+        return 1
+    fi
+    if [[ ! -b "$source" ]]; then
+        echo "错误: 找不到可挂载的文件系统设备，跳过 $disk" >&2
+        return 1
+    fi
+    if awk -v s="$source" '$1 == s { found = 1 } END { exit found ? 0 : 1 }' /proc/mounts; then
+        echo "错误: $source 已挂载，跳过 $disk" >&2
+        return 1
+    fi
+    mp="/mnt/${disk##*/}"
+    mkdir -p -- "$mp" || return 1
+    if awk -v p="$mp" '$2 == p { found = 1 } END { exit found ? 0 : 1 }' /proc/mounts; then
+        echo "错误: 挂载点 $mp 已被占用，跳过 $disk" >&2
+        return 1
+    fi
+    if [[ -n $(ls -A -- "$mp" 2>/dev/null) ]]; then
+        echo "错误: 挂载点 $mp 非空，跳过 $disk" >&2
+        return 1
+    fi
+    echo "正在挂载 $source（${disk_mount_fstype[$disk]}）到 $mp"
+    if ! mount -- "$source" "$mp"; then
+        rmdir -- "$mp" 2>/dev/null || true
+        echo "错误: 挂载失败，跳过 $disk" >&2
+        return 1
+    fi
+    auto_mount_points+=("$mp")
+    disk_mounted_by_us["$disk"]=1
+    disk_mount["$disk"]=$mp
+    free_kb=$(df -Pk -- "$mp" 2>/dev/null | awk 'NR==2 { print $4 }')
+    if [[ ! "$free_kb" =~ ^[0-9]+$ || free_kb -lt 204800 ]]; then
+        echo "错误: $disk 挂载后可用空间不足 200MB，跳过测试。" >&2
+        finish_test "$disk"
+        return 1
+    fi
+    disk_free["$disk"]=$free_kb
+    unset 'disk_issue[$disk]'
+    return 0
+}
+
+can_auto_mount() {
+    [[ -z ${disk_mount_list[$1]} && -n ${disk_mount_source[$1]} ]]
+}
+
+is_system_disk() {
+    local disk=$1 node
+    for node in "${!dev_mount[@]}"; do
+        [[ ${dev_mount[$node]} == / ]] || continue
+        [[ $(root_disk "$node") == "$disk" ]] && return 0
+    done
+    return 1
+}
+
+can_format() {
+    local disk=$1
+    [[ -b "$disk" ]] || return 1
+    [[ -z ${disk_mount_list[$disk]} && -z ${disk_mount_source[$disk]} && -z ${disk_fs_notes[$disk]} ]] || return 1
+    is_system_disk "$disk" && return 1
+    if disk_has_partition "$disk" && [[ -z ${disk_blank_part[$disk]-} ]]; then
+        return 1
+    fi
+    return 0
+}
+
+disk_has_partition() {
+    local disk=$1 node
+    for node in "${!dev_parent[@]}"; do
+        [[ ${dev_parent[$node]} == "$disk" && ${dev_type[$node]} == part ]] && return 0
+    done
+    return 1
+}
+
+format_disk() {
+    local disk=$1 part signature label
+    if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+        echo "错误: 分区和格式化需要 root 权限，跳过 $disk" >&2
+        return 1
+    fi
+    if ! can_format "$disk"; then
+        echo "错误: $disk 不是可安全格式化的空白盘，已跳过。" >&2
+        return 1
+    fi
+    if ! command -v mkfs.ext4 >/dev/null || ! command -v blkid >/dev/null; then
+        echo "错误: 需要 mkfs.ext4 和 blkid，跳过 $disk" >&2
+        return 1
+    fi
+    part=${disk_blank_part[$disk]-}
+    if [[ -n "$part" ]]; then
+        signature=$(blkid -s TYPE -o value "$part" 2>/dev/null || true)
+        if [[ -n "$signature" ]]; then
+            echo "错误: $part 已有文件系统 $signature，取消格式化。" >&2
+            return 1
+        fi
+        echo "正在把空白分区 $part 格式化为 ext4..."
+    else
+        if disk_has_partition "$disk"; then
+            echo "错误: $disk 含有不能自动处理的分区，已跳过。" >&2
+            return 1
+        fi
+        signature=$(blkid -s TYPE -o value "$disk" 2>/dev/null || true)
+        if [[ -n "$signature" ]]; then
+            echo "错误: $disk 已有文件系统 $signature，取消分区。" >&2
+            return 1
+        fi
+        if ! command -v sfdisk >/dev/null; then
+            echo "错误: 需要 sfdisk 来创建分区，跳过 $disk" >&2
+            return 1
+        fi
+        echo "正在为 $disk 创建 GPT 分区..."
+        if ! printf 'label: gpt\nstart=1MiB, type=linux\n' | sfdisk --wipe always --wipe-partitions always "$disk"; then
+            echo "错误: 分区失败，跳过 $disk" >&2
+            return 1
+        fi
+        command -v udevadm >/dev/null && udevadm settle || sleep 2
+        part=$(lsblk -lnpo NAME,TYPE "$disk" | awk '$2 == "part" { print $1; exit }')
+        if [[ -z "$part" || ! -b "$part" ]]; then
+            echo "错误: 未找到新建分区，跳过 $disk" >&2
+            return 1
+        fi
+        echo "正在把 $part 格式化为 ext4..."
+    fi
+    label=${disk##*/}
+    label=${label:0:16}
+    if ! mkfs.ext4 -F -L "$label" "$part"; then
+        echo "错误: 格式化失败，跳过 $disk" >&2
+        return 1
+    fi
+    command -v udevadm >/dev/null && udevadm settle || true
+    disk_mount_source["$disk"]=$part
+    disk_mount_fstype["$disk"]=ext4
+    mount_disk "$disk"
+}
+
+write_fstab() {
+    local disk=$1 source mp uuid fstype marker
+    source=${disk_mount_source[$disk]}
+    mp=${disk_mount[$disk]}
+    fstype=${disk_mount_fstype[$disk]:-ext4}
+    uuid=$(blkid -s UUID -o value "$source" 2>/dev/null || true)
+    if [[ ! "$uuid" =~ ^[0-9a-fA-F-]+$ || -z "$mp" ]]; then
+        echo "错误: 无法读取 $source 的 UUID，未写入开机自动挂载。" >&2
+        return 1
+    fi
+    marker="# fio.sh:${disk}"
+    if [[ -f /etc/fstab ]] && grep -qF "$marker" /etc/fstab; then
+        return 0
+    fi
+    if [[ -f /etc/fstab ]] && grep -qF " $mp " /etc/fstab; then
+        echo "警告: /etc/fstab 已有 $mp，不重复写入。"
+        return 0
+    fi
+    printf '%s\nUUID=%s %s %s defaults,nofail 0 2\n' "$marker" "$uuid" "$mp" "$fstype" >> /etc/fstab
+}
+
+remove_fstab() {
+    local disk=$1 tmp
+    [[ -f /etc/fstab ]] || return 0
+    tmp=$(mktemp) || return 1
+    if awk -v mark="# fio.sh:${disk}" '$0 == mark { skip = 1; next } skip { skip = 0; next } { print }' /etc/fstab > "$tmp"; then
+        cat "$tmp" > /etc/fstab
+    fi
+    rm -f -- "$tmp"
+}
+
+unmount_one() {
+    local disk=$1 mp
+    mp=${disk_mount[$disk]-}
+    [[ -n "$mp" ]] || return 0
+    remove_fstab "$disk"
+    if awk -v p="$mp" '$2 == p { found = 1 } END { exit found ? 0 : 1 }' /proc/mounts; then
+        if ! umount -- "$mp"; then
+            echo "警告: 卸载失败 $mp，仍保持挂载。" >&2
+            write_fstab "$disk" || true
+            return 1
+        fi
+    fi
+    rmdir -- "$mp" 2>/dev/null || true
+    disk_mounted_by_us["$disk"]=0
+}
+
+prompt_keep_mounts() {
+    local -a kept=()
+    local disk answer
+    [[ ${MOUNT_PROMPT_DONE:-0} == 1 ]] && return 0
+    MOUNT_PROMPT_DONE=1
+    for disk in "${disk_names[@]}"; do
+        [[ ${disk_mounted_by_us[$disk]-} == 1 ]] && kept+=("$disk")
+    done
+    (( ${#kept[@]} )) || return 0
+    echo
+    echo "本次自动挂载："
+    for disk in "${kept[@]}"; do
+        printf '  %s -> %s（%s）\n' "$disk" "${disk_mount[$disk]}" "${disk_mount_source[$disk]}"
+    done
+    answer=""
+    if [[ -t 0 ]]; then
+        echo "是否卸载？直接回车保持挂载，重启后仍然挂载；输入 y 卸载："
+        read -r answer || answer=""
+    else
+        echo "非交互模式默认保持挂载。"
+    fi
+    case "$answer" in
+        y|Y|yes|YES)
+            for disk in "${kept[@]}"; do
+                unmount_one "$disk"
+            done
+            echo "已按选择卸载。"
+            ;;
+        *)
+            for disk in "${kept[@]}"; do
+                write_fstab "$disk" || true
+            done
+            echo "保持挂载，并已写入 /etc/fstab。重启后这些硬盘仍会挂载。"
+            ;;
+    esac
+}
+
+echo "已识别 ${#disk_names[@]} 块硬盘。"
+blocked=0
+mountable=()
+formattable=()
+for disk in "${disk_names[@]}"; do
+    [[ -z ${disk_issue[$disk]} ]] && continue
+    if can_auto_mount "$disk"; then
+        mountable+=("$disk")
+        continue
+    fi
+    if can_format "$disk"; then
+        formattable+=("$disk")
+        continue
+    fi
+    if (( blocked == 0 )); then
+        echo "以下硬盘不能测试："
+        blocked=1
+    fi
+    printf '  %s  %s  %s\n' "$disk" "${dev_size[$disk]}" "${disk_issue[$disk]}"
+done
+if (( blocked )); then
+    echo "这些硬盘已有不能自动处理的数据或空间不足，脚本不会改动它们。"
+    echo
+fi
+
+confirm_mounts() {
+    local -a pool=("$@") answers=() picked=() choice disk
+    local index
+    (( ${#pool[@]} )) || return 0
+    echo "以下硬盘未挂载，可自动挂载已有文件系统后测试："
+    for index in "${!pool[@]}"; do
+        disk=${pool[$index]}
+        printf '  %d) %-12s %-8s 设备: %s  文件系统: %s\n' \
+            "$((index + 1))" "$disk" "${dev_size[$disk]}" "${disk_mount_source[$disk]}" "${disk_mount_fstype[$disk]}"
+    done
+    if [[ ! -t 0 ]]; then
+        echo "非交互模式不自动挂载，已跳过以上硬盘。"
+        return 0
+    fi
+    echo "是否自动挂载并测试？输入编号（多个用空格）、all 或 y；n 或回车跳过："
+    read -r -a answers || exit 1
+    if (( ${#answers[@]} == 0 )); then
+        echo "已跳过未挂载硬盘。"
+        return 0
+    fi
+    case "${answers[0]}" in
+        n|N|no|NO)
+            echo "已跳过未挂载硬盘。"
+            return 0
+            ;;
+        y|Y|yes|YES|all)
+            picked=("${pool[@]}")
+            ;;
+        *)
+            for choice in "${answers[@]}"; do
+                if [[ "$choice" == all ]]; then
+                    picked=("${pool[@]}")
+                    break
+                elif [[ "$choice" =~ ^[1-9][0-9]*$ ]] && (( choice <= ${#pool[@]} )); then
+                    picked+=("${pool[choice - 1]}")
+                else
+                    echo "错误: 无效编号 $choice" >&2
+                    exit 1
+                fi
+            done
+            ;;
+    esac
+    for disk in "${picked[@]}"; do
+        mount_disk "$disk" && selected_devices+=("$disk")
+    done
+}
+
+confirm_formats() {
+    local -a pool=("$@") answers=() picked=() choice disk
+    local index action
+    (( ${#pool[@]} )) || return 0
+    echo "以下硬盘没有可用文件系统。确认后会分区（如果还没有可用分区）、格式化为 ext4 并挂载，该盘数据会被清除："
+    for index in "${!pool[@]}"; do
+        disk=${pool[$index]}
+        if [[ -n ${disk_blank_part[$disk]-} ]]; then
+            action="格式化 ${disk_blank_part[$disk]}"
+        else
+            action="新建 GPT 分区并格式化"
+        fi
+        printf '  %d) %-12s %-8s %s\n' "$((index + 1))" "$disk" "${dev_size[$disk]}" "$action"
+    done
+    if [[ ! -t 0 ]]; then
+        echo "非交互模式不分区、不格式化，已跳过以上硬盘。"
+        return 0
+    fi
+    echo "是否继续？输入编号（多个用空格）、all 或 y；n 或回车跳过："
+    read -r -a answers || exit 1
+    if (( ${#answers[@]} == 0 )); then
+        echo "已跳过需要格式化的硬盘。"
+        return 0
+    fi
+    case "${answers[0]}" in
+        n|N|no|NO)
+            echo "已跳过需要格式化的硬盘。"
+            return 0
+            ;;
+        y|Y|yes|YES|all)
+            picked=("${pool[@]}")
+            ;;
+        *)
+            for choice in "${answers[@]}"; do
+                if [[ "$choice" == all ]]; then
+                    picked=("${pool[@]}")
+                    break
+                elif [[ "$choice" =~ ^[1-9][0-9]*$ ]] && (( choice <= ${#pool[@]} )); then
+                    picked+=("${pool[choice - 1]}")
+                else
+                    echo "错误: 无效编号 $choice" >&2
+                    exit 1
+                fi
+            done
+            ;;
+    esac
+    for disk in "${picked[@]}"; do
+        format_disk "$disk" && selected_devices+=("$disk")
+    done
+}
+
+ready=()
+for disk in "${disk_names[@]}"; do
+    [[ -z ${disk_issue[$disk]} ]] && ready+=("$disk")
+done
+
+if (( ${#requested[@]} == 0 )); then
+    confirm_formats "${formattable[@]}"
+    confirm_mounts "${mountable[@]}"
+    if [[ ! -t 0 ]]; then
+        echo "错误: 非交互模式请指定已挂载硬盘，例如: $0 /dev/vda" >&2
+        exit 1
+    fi
+    if (( ${#ready[@]} == 0 )); then
+        if (( ${#selected_devices[@]} == 0 )); then
+            prompt_keep_mounts
+            echo "没有可测试的硬盘。"
+            exit 0
+        fi
+    else
+    echo "可测试的硬盘："
+    for index in "${!ready[@]}"; do
+        disk=${ready[$index]}
+        printf '  %d) %-12s %-8s 挂载点: %-12s 可用: %s KB  %s\n' \
+            "$((index + 1))" "$disk" "${dev_size[$disk]}" "${disk_mount[$disk]}" "${disk_free[$disk]}" "${dev_model[$disk]}"
+    done
+    echo "输入编号（多个用空格分隔，all 为全部已挂载硬盘，回车跳过）："
+    read -r -a choices || exit 1
+    if (( ${#choices[@]} == 0 )); then
+        echo "已跳过已挂载硬盘。"
+    else
+    for choice in "${choices[@]}"; do
+        if [[ "$choice" == all ]]; then
+            selected_devices+=("${ready[@]}")
+            break
+        elif [[ "$choice" =~ ^[1-9][0-9]*$ ]] && (( choice <= ${#ready[@]} )); then
+            selected_devices+=("${ready[choice - 1]}")
+        else
+            echo "错误: 无效编号 $choice" >&2
+            exit 1
+        fi
+    done
+    fi
+    fi
+else
+    for item in "${requested[@]}"; do
+        if [[ "$item" == all ]]; then
+            confirm_formats "${formattable[@]}"
+            confirm_mounts "${mountable[@]}"
+            selected_devices+=("${ready[@]}")
+            break
+        fi
+        if [[ -z ${dev_type[$item]} ]]; then
+            echo "错误: 未找到硬盘 $item" >&2
+            exit 1
+        fi
+        if [[ ${dev_type[$item]} != disk ]]; then
+            echo "错误: $item 不是整块硬盘，请选择磁盘而不是分区。" >&2
+            exit 1
+        fi
+        if can_auto_mount "$item"; then
+            confirm_mounts "$item"
+            continue
+        fi
+        if can_format "$item"; then
+            confirm_formats "$item"
+            continue
+        fi
+        if [[ -n ${disk_issue[$item]} ]]; then
+            echo "错误: $item ${disk_issue[$item]}" >&2
+            exit 1
+        fi
+        selected_devices+=("$item")
+    done
+fi
+if (( ${#selected_devices[@]} == 0 )); then
+    prompt_keep_mounts
+    echo "没有要测试的硬盘。"
+    exit 0
+fi
+
 run_disk_test() {
-    local dir=$1
-    TEST_DIR=$(mktemp -d -- "${dir%/}/.fio-test.XXXXXXXX") || return 1
+    local device=$1 mount=$2
+    cleanup
+    TEST_DIR=$(mktemp -d -- "${mount%/}/.fio-test.XXXXXXXX") || return 1
     TEST_FILE="$TEST_DIR/data"
     echo
-    echo "正在测试目录: $dir"
-    df -Pk -- "$dir" | tail -n 1
+    echo "正在测试硬盘: $device"
+    echo "使用挂载点: $mount"
+    echo "测试方式: 临时文件（不写裸设备，结束后删除）"
+    df -Pk -- "$mount" | awk 'NR==1 || NR==2'
     echo "正在准备测试环境..."
     if ! fio --name=prepare --filename="$TEST_FILE" --size="$TEST_SIZE" --bs=1M --iodepth=1 --direct=1 --rw=write --ioengine=sync --numjobs=1 --group_reporting --time_based=0 > /dev/null 2>&1; then
         echo "错误: 测试文件准备失败，请检查剩余空间、权限和 direct I/O 支持。" >&2
-        cleanup
+        finish_test "$device"
         return 1
     fi
+
 
 # 函数：运行fio测试并解析结果
 run_fio_test() {
@@ -371,7 +912,7 @@ generate_test_data() {
 }
 
 # 主程序开始
-echo "fio Disk Speed Tests (Mixed R/W 50/50) (Partition -):"
+echo "fio Disk Speed Tests (Mixed R/W 50/50) (Disk: ${device}, Mount: ${mount}):"
 echo "---------------------------------"
 echo
 
@@ -384,7 +925,7 @@ else
 fi
 
 # 执行测试
-echo "正在执行磁盘性能测试，请稍候..."
+echo "正在执行文件系统性能测试，请稍候..."
 echo
 
 if [ "$USE_SIMULATION" = true ]; then
@@ -406,22 +947,22 @@ if [ "$USE_SIMULATION" = true ]; then
 else
     # 实际测试
     echo "正在测试 4k 混合读写..."
-    result_4k=$(run_simple_test "4k" "randrw") || { cleanup; return 1; }
+    result_4k=$(run_simple_test "4k" "randrw") || { finish_test "$device"; return 1; }
     echo "  4k 混合读写: $result_4k"
     echo
     
     echo "正在测试 64k 混合读写..."
-    result_64k=$(run_simple_test "64k" "randrw") || { cleanup; return 1; }
+    result_64k=$(run_simple_test "64k" "randrw") || { finish_test "$device"; return 1; }
     echo "  64k 混合读写: $result_64k"
     echo
     
     echo "正在测试 512k 混合读写..."
-    result_512k=$(run_simple_test "512k" "randrw") || { cleanup; return 1; }
+    result_512k=$(run_simple_test "512k" "randrw") || { finish_test "$device"; return 1; }
     echo "  512k 混合读写: $result_512k"
     echo
     
     echo "正在测试 1m 混合读写..."
-    result_1m=$(run_simple_test "1m" "randrw") || { cleanup; return 1; }
+    result_1m=$(run_simple_test "1m" "randrw") || { finish_test "$device"; return 1; }
     echo "  1m 混合读写: $result_1m"
     echo
 fi
@@ -542,11 +1083,12 @@ echo "Total      | $(printf "%-20s" "$total_512k") | $(printf "%-20s" "$total_1m
 echo
 echo "测试完成！"
 echo "注意：测试结果会因硬件配置、系统负载等因素而有所不同"
-cleanup
+finish_test "$device"
 }
 
 status=0
-for dir in "${selected_dirs[@]}"; do
-    run_disk_test "$dir" || status=1
+for device in "${selected_devices[@]}"; do
+    run_disk_test "$device" "${disk_mount[$device]}" || status=1
 done
+prompt_keep_mounts
 exit "$status"
