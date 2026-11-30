@@ -166,6 +166,7 @@ probe_kind() {
     else
         iops=$(awk -v v="$iops" 'BEGIN { printf "%.0f", v }')
     fi
+    iops=${iops%%.*}
     lat=$(awk -v v="${lat% *}" -v u="${lat#* }" 'BEGIN { if (u == "ns") v /= 1000; else if (u == "ms") v *= 1000; printf "%.0f", v }')
     printf '%s %s %s\n' "$iops" "$lat" "$bw"
 }
