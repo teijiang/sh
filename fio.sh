@@ -159,15 +159,10 @@ probe_kind() {
     printf '%s\n' "$out" | awk '/^ *read:|IOPS=|BW=|clat percentiles|50\.00th=|99\.00th=|avg=/' >/dev/tty
     iops=$(printf '%s\n' "$out" | awk '/^ *read:/ { if (match($0, /IOPS=[0-9.]+k?/)) { print substr($0, RSTART + 5, RLENGTH - 5); exit } }')
     bw=$(printf '%s\n' "$out" | awk '/^ *read:/ { if (match($0, /BW=[0-9.]+[KMGT]?iB\/s/)) { value = substr($0, RSTART + 3, RLENGTH - 3); sub(/iB\/s/, "", value); print value; exit } }')
-    lat=$(printf '%s\n' "$out" | awk '/clat percentiles \(usec\)/ { unit="us"; next } /clat percentiles \(nsec\)/ { unit="ns"; next } /clat percentiles \(msec\)/ { unit="ms"; next } unit && /50\.00th=/ { line=$0; sub(/.*50\.00th=\[ */, "", line); sub(/\].*/, "", line); print line, unit; exit }')
-    [[ "$iops" =~ ^[0-9]+(\.[0-9]+)?k?$ && "$lat" =~ ^[0-9.]+\ (us|ns|ms)$ ]] || return 1
-    if [[ "$iops" == *k ]]; then
-        iops=$(awk -v v="${iops%k}" 'BEGIN { printf "%.0f", v * 1000 }')
-    else
-        iops=$(awk -v v="$iops" 'BEGIN { printf "%.0f", v }')
-    fi
-    iops=${iops%%.*}
-    lat=$(awk -v v="${lat% *}" -v u="${lat#* }" 'BEGIN { if (u == "ns") v /= 1000; else if (u == "ms") v *= 1000; printf "%.0f", v }')
+    lat=$(printf '%s\n' "$out" | awk '/clat percentiles \(usec\)/ { unit="us"; next } /clat percentiles \(nsec\)/ { unit="ns"; next } /clat percentiles \(msec\)/ { unit="ms"; next } unit && index($0, "50.00th=") { line=$0; sub(/.*50\.00th=\[ */, "", line); sub(/\].*/, "", line); gsub(/ /, "", line); print line, unit; exit }')
+    [[ "$iops" =~ ^[0-9]+([.][0-9]+)?k?$ && "$lat" =~ ^[0-9]+([.][0-9]+)?[[:space:]]+(us|ns|ms)$ ]] || return 1
+    iops=$(awk -v v="${iops%k}" -v k="${iops##*[0-9.]}" 'BEGIN { if (k == "k") v *= 1000; printf "%d", v + 0.5 }')
+    lat=$(awk -v raw="$lat" 'BEGIN { split(raw, a, /[[:space:]]+/); v=a[1] + 0; if (a[2] == "ns") v /= 1000; else if (a[2] == "ms") v *= 1000; printf "%d", v + 0.5 }')
     printf '%s %s %s\n' "$iops" "$lat" "$bw"
 }
 
