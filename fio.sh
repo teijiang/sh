@@ -180,14 +180,12 @@ disk_kind() {
     elif [[ "$udev_rate" =~ ^[1-9][0-9]*$ || "$model" == *HDD* ]]; then
         kind=HDD
     else
-        echo "正在用 4K 只读测速判断 $disk 的类型..." >/dev/tty
         probe=$(probe_kind "$disk" || true)
         iops=${probe%% *}
         lat=${probe#* }
         lat=${lat%% *}
         bw=${probe##* }
         if [[ "$iops" =~ ^[0-9]+$ && "$lat" =~ ^[0-9]+$ ]]; then
-            echo "  $disk  4K随机读: ${iops} IOPS，带宽: ${bw:-未知}，中位延迟: ${lat} 微秒" >/dev/tty
             if (( iops >= 2000 && lat < 1000 )); then
                 kind=SSD
             else
@@ -747,7 +745,8 @@ run_disk_test() {
     echo "测试方式: 临时文件（不写裸设备，结束后删除）"
     df -Pk -- "$mount" | awk 'NR==1 || NR==2'
     echo "正在准备测试环境..."
-    disk_kind=$(disk_kind "$device")
+    disk_kind=${disk_kind_cache[$device]-}
+    [[ -n "$disk_kind" ]] || disk_kind=$(disk_kind "$device")
     free_kb=$(df -Pk -- "$mount" 2>/dev/null | awk 'NR==2 { print $4 }')
     if [[ "$disk_kind" == SSD && "$free_kb" =~ ^[0-9]+$ && free_kb -ge 6291456 ]]; then
         TEST_SIZE=4G
