@@ -19,7 +19,7 @@ section() {
 
 printf '%s%s%s\n' "$COLOR_TITLE" '========== 站长 VPS 性能检测 v0.4 ==========' "$COLOR_RESET"
 printf '  将依次检测：系统、磁盘、CPU、内存、稳定性，最后给出人话结论（约 90 秒）\n'
- 
+
 # 全局变量
 declare -gi DISK_IOPS=0
 declare -gi MEMORY_BANDWIDTH=0
@@ -57,7 +57,7 @@ install_tools() {
     command -v bc &>/dev/null || tools_needed="$tools_needed bc"
     command -v jq &>/dev/null || tools_needed="$tools_needed jq"
     command -v curl &>/dev/null || tools_needed="$tools_needed curl"
-    
+
     if [[ -n "$tools_needed" ]]; then
         echo "  [准备] 安装必要工具:$tools_needed"
         if command -v apt-get &>/dev/null; then
@@ -75,20 +75,20 @@ format_number() {
     # 移除非数字字符
     num_str=$(echo "$num" | tr -cd '0-9')
     [[ -z "$num_str" ]] && echo "0" && return
-    
+
     # 直接使用字符串处理大数值
     echo "$num_str" | awk '{printf "%'\''d", $1}'
-     
+
 }
 
 # 安全的浮点数比较
 float_compare() {
     local val1=$1
-    local op=$2  
+    local op=$2
     local val2=$3
     echo "$val1 $op $val2" | bc -l 2>/dev/null || echo 0
-} 
- 
+}
+
 # 下载与当前 Linux 架构匹配的预编译 cpubench，不在服务器安装 Go。
 build_cpubench() {
     local arch url bin=/tmp/cpubench tmp magic
@@ -149,9 +149,9 @@ build_cpubench() {
 # ==================== 虚拟化检测 ====================
 detect_virtualization() {
     section "系统信息"
-    
+
     local virt_type="未知"
-    
+
     # 检测容器环境
     if [ -f /proc/1/cgroup ]; then
         if grep -qi "docker" /proc/1/cgroup; then
@@ -162,7 +162,7 @@ detect_virtualization() {
             virt_type="LXC"
         fi
     fi
-    
+
     # 检测虚拟机环境
     if [[ "$virt_type" == "未知" ]]; then
         if [[ -f /proc/cpuinfo ]]; then
@@ -191,7 +191,7 @@ detect_virtualization() {
             [[ "$sysd_virt" != "none" ]] && virt_type="$sysd_virt"
         fi
     fi
-    
+
     VIRT_TYPE="$virt_type"
     echo "  架构类型 : $virt_type"
 }
@@ -288,7 +288,7 @@ test_disk_performance() {
     fi
 
     rm -f "$test_file" "$result_file" 2>/dev/null
-} 	
+}
 # ==================== 2. CPU性能测试 ====================
 test_cpu_performance() {
     section "CPU 测速"
@@ -469,26 +469,26 @@ test_memory_bandwidth() {
 # ==================== 4. 中断风暴检测 ====================
 test_interrupt_stability() {
     section "稳定性测试"
-    
+
     local before_file="/tmp/interrupts_before"
     local after_file="/tmp/interrupts_after"
-    
+
     cat /proc/interrupts > "$before_file" 2>/dev/null
     local before_total=$(awk 'NR>1 && NF>2 {for(i=2;i<=NF-3;i++) if($i~/^[0-9]+$/) sum+=$i} END{print sum+0}' "$before_file")
-    
+
     echo "  [测试] 运行系统负载测试（5 秒）..."
     {
         for i in $(seq 1 $(nproc)); do
-            timeout 5 bash -c 'x=0; while [ $((x++)) -lt 10000000 ]; do :; done' & 
+            timeout 5 bash -c 'x=0; while [ $((x++)) -lt 10000000 ]; do :; done' &
         done
-        timeout 5 dd if=/dev/zero of=/tmp/loadtest bs=1M count=100 conv=fdatasync >/dev/null 2>&1 & 
+        timeout 5 dd if=/dev/zero of=/tmp/loadtest bs=1M count=100 conv=fdatasync >/dev/null 2>&1 &
         wait
     } >/dev/null 2>&1
-    
+
     sleep 1
     cat /proc/interrupts > "$after_file" 2>/dev/null
     local after_total=$(awk 'NR>1 && NF>2 {for(i=2;i<=NF-3;i++) if($i~/^[0-9]+$/) sum+=$i} END{print sum+0}' "$after_file")
-    
+
     local interrupt_rate=$(( (after_total - before_total) / 5 ))
     INTERRUPT_RATE=$interrupt_rate
 
@@ -498,12 +498,12 @@ test_interrupt_stability() {
         while read -r line; do
             local irq=$(echo "$line" | awk '{print $1}' | tr -d ':')
             [[ ! "$irq" =~ ^[0-9]+$ ]] && continue
-            
+
             local before_count=$(grep "^ *$irq:" "$before_file" 2>/dev/null | \
                 awk 'NF>2 {sum=0; for(i=2;i<=NF-3;i++) if($i~/^[0-9]+$/) sum+=$i; print sum}')
             local after_count=$(grep "^ *$irq:" "$after_file" 2>/dev/null | \
                 awk 'NF>2 {sum=0; for(i=2;i<=NF-3;i++) if($i~/^[0-9]+$/) sum+=$i; print sum}')
-            
+
             if [[ -n "$before_count" && -n "$after_count" && "$after_count" -gt "$before_count" ]]; then
                 local diff=$((after_count - before_count))
                 if [[ $diff -gt 2000 ]]; then
@@ -536,17 +536,17 @@ test_interrupt_stability() {
 # ==================== 5. 修复的网络延迟测试 ====================
 test_network_latency() {
     section "网络测试"
-    
+
     local targets=("8.8.8.8" "1.1.1.1")
     local total_latency="0"
     local successful_pings=0
-    
+
     for target in "${targets[@]}"; do
         echo "测试到 $target 的延迟..."
         local ping_result=$(timeout 3 ping -c 3 -W 1 "$target" 2>/dev/null | \
             grep "time=" | awk -F'time=' '{print $2}' | awk '{print $1}' | \
             awk '{sum+=$1; count++} END {if(count>0) printf "%.2f", sum/count; else print "0"}')
-        
+
         if [[ "$ping_result" =~ ^[0-9.]+$ ]] && [[ $(echo "$ping_result > 0" | bc 2>/dev/null || echo 0) -eq 1 ]]; then
             total_latency=$(echo "$total_latency + $ping_result" | bc)
             successful_pings=$((successful_pings + 1))
@@ -555,7 +555,7 @@ test_network_latency() {
             echo "延迟: 超时"
         fi
     done
-    
+
     if [[ $successful_pings -gt 0 ]]; then
         NETWORK_LATENCY=$(echo "scale=2; $total_latency / $successful_pings" | bc)
         echo "平均网络延迟: ${NETWORK_LATENCY}ms"
@@ -642,7 +642,92 @@ assess_overselling() {
         missing=1
     fi
 
-    local oversell_level summary_advice
+    local oversell_level summary_advice cpu_tier disk_tier mem_tier nickname nickname_note
+    # 单项分档：3=强悍，2=折中，1=较差，0=缺失
+    cpu_tier=0
+    if [[ "$CPU_BENCH_OK" -eq 1 ]]; then
+        if (( CPU_GB5_SINGLE_EST >= 1600 )); then
+            cpu_tier=3
+        elif (( CPU_GB5_SINGLE_EST >= 900 )); then
+            cpu_tier=2
+        else
+            cpu_tier=1
+        fi
+        if (( steal_level == 3 )) || { [[ "$cores" -gt 1 ]] && (( efficiency_percent < 50 )); }; then
+            cpu_tier=1
+        elif (( cpu_tier == 3 )) && { (( steal_level == 2 )) || { [[ "$cores" -gt 1 ]] && (( efficiency_percent < 70 )); }; }; then
+            cpu_tier=2
+        fi
+    fi
+
+    disk_tier=0
+    if (( DISK_READ_OK && DISK_WRITE_OK )); then
+        if (( DISK_IOPS_STR > 10000 && DISK_WRITE_MBPS > 500 )); then
+            disk_tier=3
+        elif (( DISK_IOPS_STR > 3000 && DISK_WRITE_MBPS > 200 )); then
+            disk_tier=2
+        else
+            disk_tier=1
+        fi
+    elif (( DISK_READ_OK )); then
+        if (( DISK_IOPS_STR > 10000 )); then
+            disk_tier=3
+        elif (( DISK_IOPS_STR > 3000 )); then
+            disk_tier=2
+        else
+            disk_tier=1
+        fi
+    elif (( DISK_WRITE_OK )); then
+        if (( DISK_WRITE_MBPS > 500 )); then
+            disk_tier=3
+        elif (( DISK_WRITE_MBPS > 200 )); then
+            disk_tier=2
+        else
+            disk_tier=1
+        fi
+    fi
+
+    mem_tier=0
+    if (( MEMORY_BANDWIDTH > 0 )); then
+        if (( MEMORY_BANDWIDTH > 15 * 1024 )); then
+            mem_tier=3
+        elif (( MEMORY_BANDWIDTH > 8 * 1024 )); then
+            mem_tier=2
+        else
+            mem_tier=1
+        fi
+    fi
+
+    nickname="待定"
+    nickname_note="部分关键项目未测得，暂不授予机器称号"
+    if (( cpu_tier > 0 && disk_tier > 0 && mem_tier > 0 )); then
+        if (( cpu_tier == 3 && disk_tier == 3 && mem_tier == 3 )); then
+            nickname="牛头人"
+            nickname_note="CPU、硬盘、内存三项都强"
+        elif (( cpu_tier == 3 && disk_tier == 3 )); then
+            nickname="猎豹"
+            nickname_note="CPU、硬盘强悍"
+        elif (( disk_tier == 3 )); then
+            nickname="钻舰队长"
+            nickname_note="钻石硬盘"
+        elif (( cpu_tier == 2 && disk_tier == 1 && mem_tier == 1 )); then
+            nickname="鸡贼王"
+            nickname_note="CPU 折中、硬盘内存差"
+        elif (( cpu_tier == 1 && disk_tier == 1 && mem_tier == 1 )); then
+            nickname="远古巨瘦"
+            nickname_note="稀烂货"
+        elif (( disk_tier == 1 )); then
+            nickname="石磨盘"
+            nickname_note="石头硬盘"
+        elif (( cpu_tier == 1 )); then
+            nickname="远古巨瘦"
+            nickname_note="稀烂货（CPU 偏弱或抢占严重）"
+        else
+            nickname="半马人"
+            nickname_note="CPU、硬盘、内存折中均衡"
+        fi
+    fi
+
     case "$severity" in
         3)
             oversell_level="🔴 高风险：疑似严重超售或硬件/IO 限速明显"
@@ -668,6 +753,7 @@ assess_overselling() {
     esac
 
     printf '%s  综合评价 : %s%s\n' "$COLOR_TITLE" "$oversell_level" "$COLOR_RESET"
+    printf '%s  机器称号 : %s —— %s%s\n' "$COLOR_TITLE" "$nickname" "$nickname_note" "$COLOR_RESET"
     echo "  使用建议 : $summary_advice"
     if [[ -n "$reasons" ]]; then
         echo "  扣分原因 :"
@@ -678,11 +764,11 @@ assess_overselling() {
 }
 
 testc() {
-     
+
     cache_mb=$(echo "$l3_cache" | sed 's/.*\\([0-9]\\+\\) MB.*/\\1/')
     [ -n "$cache_mb" ] || cache_mb=0
     cache_bonus=$(($cache_mb * 20))
-    echo "L3 cache $cache_mb"   
+    echo "L3 cache $cache_mb"
     #estimate_gb5_from_benchmarks 118 216 531
     #test_cpu_performance
     #test_cpu_multicore_efficiency
@@ -697,7 +783,7 @@ main() {
     test_interrupt_stability
     #test_network_latency
     assess_overselling
-    
+
     printf '\n%s检测完成。%s\n' "$COLOR_RESULT" "$COLOR_RESET"
 }
 
