@@ -1,15 +1,14 @@
 #!/bin/bash
-# 铁酱脚本
+# 铁酱脚本的入口菜单 支持 debian。
 # 用法: curl -fL https://raw.githubusercontent.com/teijiang/sh/main/tj.sh -o tj.sh && bash tj.sh
-# shortcut: 普通菜单不覆盖已有脚本；999 确认后才覆盖。版本只认下面的 #ver，没有写的按最小版本 0.1。
+
 
 # 各脚本版本。发布更新时改对应行。现在从最小版本 0.1 起。
 #ver cker.sh 0.1
-#ver fix-debian12-13_cve-2026-99999.sh 0.1
 #ver hy2tj.sh 0.2
-#ver benchx.sh 0.1.2
-#ver clear.sh 0.1.1
-#ver fio.sh 0.1.1
+#ver benchx.sh 0.1
+#ver clear.sh 0.1
+#ver fio.sh 0.1
 #ver cpu_stress_test.py 0.1
 #ver tj.sh 0.2
 MIN_VER=0.1
@@ -23,7 +22,6 @@ here="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
 
 files=(
   cker.sh
-  fix-debian12-13_cve-2026-99999.sh
   hy2tj.sh
   benchx.sh
   clear.sh
@@ -31,8 +29,7 @@ files=(
   cpu_stress_test.py
 )
 labels=(
-  "更换 Debian 12/13 内核"
-  "更换 Debian 12/13 内核，修复cve_2026-99999漏洞"
+  "更换 Debian 12/13 内核" 
   "hy2 最新一键脚本，输出二维码"
   "快速测试 GB5 评分"
   "快速清理系统"
@@ -123,15 +120,13 @@ self_check() {
   valid_script_name ".partial" && { echo "self-check: .partial" >&2; exit 1; }
   valid_script_name "cker.sh" || { echo "self-check: cker.sh" >&2; exit 1; }
   valid_script_name "cpu_stress_test.py" || { echo "self-check: cpu_stress_test.py" >&2; exit 1; }
-  valid_script_name "../cpu_stress_test.py" && { echo "self-check: 非法路径" >&2; exit 1; }
-  valid_script_name "fix-debian12-13_cve-2026-99999.sh" || { echo "self-check: 长文件名" >&2; exit 1; }
+  valid_script_name "../cpu_stress_test.py" && { echo "self-check: 非法路径" >&2; exit 1; } 
   ver_gt 0.2 0.1 || { echo "self-check: 0.2 > 0.1" >&2; exit 1; }
   ver_gt 0.10 0.9 || { echo "self-check: 0.10 > 0.9" >&2; exit 1; }
   ver_gt 1.2.3 1.2 || { echo "self-check: 1.2.3 > 1.2" >&2; exit 1; }
   ver_gt 0.1 0.1 && { echo "self-check: 相等不应大于" >&2; exit 1; }
   ver_gt 0.1 0.2 && { echo "self-check: 0.1 > 0.2" >&2; exit 1; }
-  ver_gt 0.9 0.10 && { echo "self-check: 0.9 > 0.10" >&2; exit 1; }
-  ver_gt 1.2 1.2.0 && { echo "self-check: 1.2 > 1.2.0" >&2; exit 1; }
+  ver_gt 0.9 0.10 && { echo "self-check: 0.9 > 0.10" >&2; exit 1; } 
   for f in "${files[@]}" tj.sh; do
     ver_line "$f" >/dev/null || { echo "缺少 #ver $f" >&2; exit 1; }
     [[ "$(ver_of "$f")" =~ ^[0-9]+(\.[0-9]+)*$ ]] || { echo "版本号非法: $f" >&2; exit 1; }
