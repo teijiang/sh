@@ -1,9 +1,9 @@
 #!/bin/bash
 
-# FIO磁盘性能测试脚本
+# FIO磁盘性能测试脚本 v0.1.1
 # 模拟yabs开源项目的测试输出格式
-
 # 检查fio是否安装，如果没有则自动安装
+
 if ! command -v fio &> /dev/null; then
     echo "检测到fio未安装，正在自动安装..."
     
