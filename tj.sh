@@ -6,9 +6,9 @@
 # 各脚本版本。发布更新时改对应行。现在从最小版本 0.1 起。
 #ver cker.sh 0.1
 #ver hy2tj.sh 0.2
-#ver benchx.sh 0.1
+#ver benchx.sh 0.1.2
 #ver clear.sh 0.1
-#ver fio.sh 0.1
+#ver fio.sh 0.1.1
 #ver cpu_stress_test.py 0.1
 #ver tj.sh 0.2
 MIN_VER=0.1
@@ -33,7 +33,7 @@ labels=(
   "hy2 最新一键脚本，输出二维码"
   "快速测试 GB5 评分"
   "快速清理系统"
-  "硬盘经典测试"
+  "多硬盘经典测试"
   "CPU 高负载压力测试"
 )
 
