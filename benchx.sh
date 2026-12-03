@@ -18,7 +18,7 @@ section() {
 }
 
 printf '%s%s%s\n' "$COLOR_TITLE" '========== 站长专用 VPS 性能检测 ==========' "$COLOR_RESET"
-printf '  将依次检测：系统、磁盘、CPU、内存、稳定性，最后给出 结论（约 90 秒）\n'
+printf '  将依次检测：系统、磁盘、CPU、内存、稳定性，最后给出结论（约 30-90 秒）\n'
 
 # 全局变量
 declare -gi DISK_IOPS=0
