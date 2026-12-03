@@ -750,30 +750,30 @@ assess_overselling() {
     nickname="待定"
     nickname_note="部分关键项目未测得，暂不授予机器称号"
     if (( cpu_tier > 0 && disk_tier > 0 && mem_tier > 0 )); then
-        if (( cpu_tier == 3 && disk_tier == 3 && mem_tier == 3 )); then
-            nickname="牛头人"
-            nickname_note="CPU、硬盘、内存三项都强"
-        elif (( cpu_tier == 3 && disk_tier == 3 )); then
-            nickname="猎豹"
-            nickname_note="CPU、硬盘强悍"
-        elif (( disk_tier == 3 )); then
-            nickname="钻舰队长"
-            nickname_note="钻石硬盘"
+        if (( cpu_tier == 1 && disk_tier == 1 && mem_tier == 1 )); then
+            nickname="远古巨瘦"
+            nickname_note="稀烂货"
         elif (( cpu_tier == 2 && disk_tier == 1 && mem_tier == 1 )); then
             nickname="鸡贼王"
             nickname_note="CPU 折中、硬盘内存差"
-        elif (( cpu_tier == 1 && disk_tier == 1 && mem_tier == 1 )); then
-            nickname="远古巨瘦"
-            nickname_note="稀烂货"
+        elif (( disk_tier == 3 && cpu_tier < 3 )); then
+            nickname="钻舰队长"
+            nickname_note="钻石硬盘"
         elif (( disk_tier == 1 )); then
             nickname="石磨盘"
             nickname_note="石头硬盘"
-        elif (( cpu_tier == 1 )); then
-            nickname="远古巨瘦"
-            nickname_note="稀烂货（CPU 偏弱或抢占严重）"
-        else
+        elif (( cpu_tier == 2 && disk_tier == 2 && mem_tier == 2 )); then
             nickname="半马人"
-            nickname_note="CPU、硬盘、内存折中均衡"
+            nickname_note="CPU、硬盘、内存折中"
+        elif (( cpu_tier == 3 && disk_tier == 3 && mem_tier < 3 )); then
+            nickname="猎豹"
+            nickname_note="CPU、硬盘强悍"
+        elif (( cpu_tier == 3 && disk_tier == 3 && mem_tier == 3 )); then
+            nickname="牛头人"
+            nickname_note="三项都强"
+        else
+            nickname="混合型"
+            nickname_note="CPU、硬盘、内存档位不均衡"
         fi
     fi
 
