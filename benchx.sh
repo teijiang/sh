@@ -1,6 +1,6 @@
 #!/bin/bash
 # VPS 性能快速检测脚本 v0.1.2
-# by tj 机组(teijiang,远古巨瘦,钻舰队长,鸡贼王，石巨人,牛头人)带领claude、dp3出品
+# by tj 机组(teijiang,远古巨瘦,钻舰队长,鸡贼王，石巨人,牛头人)带领claude、dp3、哈机密h 出品
 # CPU 项改为 cpubench（Go）。综合指数是五项 ops/s 的几何平均，不是 GB5；拿到对照机器后再校准。
 
 # 仅在交互终端启用颜色，重定向输出及 NO_COLOR 环境下保持纯文本。
