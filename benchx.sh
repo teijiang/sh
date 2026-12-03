@@ -18,7 +18,7 @@ section() {
 }
 
 printf '%s%s%s\n' "$COLOR_TITLE" '========== 站长专用 VPS 性能检测 ==========' "$COLOR_RESET"
-printf '  将依次检测：系统、磁盘、CPU、内存、稳定性，最后给出结论（约 30-90 秒）\n'
+printf '  将依次检测：系统、磁盘、CPU、内存、稳定性，最后给出 结论（约 30-90 秒）\n'
 
 # 全局变量
 declare -gi DISK_IOPS=0
@@ -103,7 +103,52 @@ build_cpubench() {
 
     url="${CPUBENCH_BASE_URL%/}/cpubench-linux-${arch}"
     tmp="${bin}.download.$$"
-    echo "  [准备] 正在获取 CPU 测速程序..."
+    if [[ ! -x "$bin" ]]; then
+        echo "  [提示] CPU 测速需要从以下地址下载预编译程序："
+        echo "         ${url}"
+        local reply=""
+        if [[ -t 0 ]]; then
+            read -r -p "  是否同意下载并运行该测试程序？[y/N]: " reply
+        elif (exec < /dev/tty) 2>/dev/null; then
+            read -r -p "  是否同意下载并运行该测试程序？[y/N]: " reply < /dev/tty
+        else
+            echo "  [取消] 当前为非交互环境，且本机尚无 ${bin}，已跳过下载。"
+            return 2
+        fi
+        case "$reply" in
+            [yY]|[yY][eE][sS]) ;;
+            *)
+                echo "  [取消] 未获得下载授权，已跳过 CPU 测试。"
+                return 2
+                ;;
+        esac
+    else
+        magic=$(od -An -tx1 -N4 "$bin" 2>/dev/null | tr -d ' \n\r')
+        if [[ "$magic" == "7f454c46" ]]; then
+            echo "  [准备] 检测到本地已有 CPU 测速程序，跳过下载。"
+            return 0
+        fi
+        echo "  [提示] 本地 ${bin} 不是有效的 Linux ELF 程序，需要重新下载："
+        echo "         ${url}"
+        local reply=""
+        if [[ -t 0 ]]; then
+            read -r -p "  是否同意重新下载并运行该测试程序？[y/N]: " reply
+        elif (exec < /dev/tty) 2>/dev/null; then
+            read -r -p "  是否同意重新下载并运行该测试程序？[y/N]: " reply < /dev/tty
+        else
+            echo "  [取消] 当前为非交互环境，无法确认下载授权，已跳过 CPU 测试。"
+            return 2
+        fi
+        case "$reply" in
+            [yY]|[yY][eE][sS]) ;;
+            *)
+                echo "  [取消] 未获得下载授权，已跳过 CPU 测试。"
+                return 2
+                ;;
+        esac
+    fi
+
+    echo "  [准备] 正在下载 CPU 测速程序..."
     rm -f "$bin" "$tmp"
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL --retry 2 --connect-timeout 20 -o "$tmp" "$url" || {
@@ -318,7 +363,11 @@ test_cpu_performance() {
     fi
 
     CPU_BENCH_OK=0
-    if ! build_cpubench; then
+    local build_rc=0
+    build_cpubench || build_rc=$?
+    if (( build_rc == 2 )); then
+        return
+    elif (( build_rc != 0 )); then
         echo "  [失败] CPU 测试程序下载或校验失败，跳过测试"
         return
     fi
