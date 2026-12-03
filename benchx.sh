@@ -1,6 +1,6 @@
 #!/bin/bash
-# VPS 性能快速检测脚本 v0.1.1
-# by tj 机组(teijiang,远古巨瘦,钻舰队长,鸡贼王，石巨人,牛头人)带领claude、gpt出品
+# VPS 性能快速检测脚本 v0.1.2
+# by tj 机组(teijiang,远古巨瘦,钻舰队长,鸡贼王，石巨人,牛头人)带领claude、dp3出品
 # CPU 项改为 cpubench（Go）。综合指数是五项 ops/s 的几何平均，不是 GB5；拿到对照机器后再校准。
 
 # 仅在交互终端启用颜色，重定向输出及 NO_COLOR 环境下保持纯文本。
@@ -274,7 +274,7 @@ test_disk_performance() {
 test_cpu_performance() {
     section "CPU 测试"
 
-    local cpu_model cpu_mhz physical eff cv go_ver name single multi scale json bench_cpus change_pct
+    local cpu_model cpu_mhz physical eff cv go_ver name single multi scale json bench_cpus change_pct gm4_single gm4_multi gm4_scale
     cpu_model=$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//')
     [[ -z "$cpu_model" ]] && cpu_model="未知"
     cores=$(nproc 2>/dev/null || echo 1)
@@ -346,8 +346,11 @@ test_cpu_performance() {
     CPU_SINGLE_SCORE=$(jq -r '.single_geomean | floor' <<<"$json")
     CPU_MULTI_SCORE=$(jq -r '.multi_geomean | floor' <<<"$json")
     CPU_SCALE=$(awk -v s="$(jq -r '.scale_geomean' <<<"$json")" 'BEGIN { printf "%.4f", s }')
-    CPU_GB5_SINGLE_EST=$(awk -v s="$CPU_SINGLE_SCORE" 'BEGIN { printf "%.0f", 484.2732235676 + 0.001651367084733 * s * 0.9}')
-    CPU_GB5_MULTI_EST=$(awk -v s="$CPU_GB5_SINGLE_EST" -v x="$CPU_SCALE" 'BEGIN { printf "%.0f", s * x * 1.1 }')
+    # pointer_chase 受 L3 容量影响极大且跨机跳变，GB5 拟合改用其余四项的几何平均（gm4）
+    read -r gm4_single gm4_multi < <(jq -r '[(.results.hash_lookup.single * .results.string_render.single * .results.json_roundtrip.single * .results.branchy_parse.single), (.results.hash_lookup.multi * .results.string_render.multi * .results.json_roundtrip.multi * .results.branchy_parse.multi)] | @tsv' <<<"$json" | awk '{ printf "%.6f %.6f\n", ($1+0)^0.25, ($2+0)^0.25 }')
+    gm4_scale=$(awk -v s="$gm4_single" -v m="$gm4_multi" 'BEGIN { if (s > 0) printf "%.6f", m / s; else print "0" }')
+    CPU_GB5_SINGLE_EST=$(awk -v g="$gm4_single" 'BEGIN { printf "%.0f", 0.0061361352 * g }')
+    CPU_GB5_MULTI_EST=$(awk -v g="$gm4_multi" 'BEGIN { printf "%.0f", 0.0065584990 * g }')
     STEAL_PCT=$(awk -v s="$(jq -r '.steal_pct' <<<"$json")" 'BEGIN { printf "%.2f", s }')
     cv=$(awk -v s="$(jq -r '.single_cv_pct' <<<"$json")" 'BEGIN { printf "%.2f", s }')
     go_ver=$(jq -r '.go_version' <<<"$json")
@@ -374,9 +377,9 @@ test_cpu_performance() {
     fi
     echo
     echo "  GB5 估算（仅供参考，非实测）"
-    echo "    单核: $(format_number "$CPU_GB5_SINGLE_EST")"
+    echo "    单核: $(format_number "$CPU_GB5_SINGLE_EST")（四项 gm4 比例估值）"
     if (( bench_cpus > 1 )); then
-        echo "    多核: $(format_number "$CPU_GB5_MULTI_EST")（单核估值 × ${CPU_SCALE} × 1.1）"
+        echo "    多核: $(format_number "$CPU_GB5_MULTI_EST")（四项 gm4 比例估值，扩展比 ${gm4_scale}x）"
     fi
 }
 
