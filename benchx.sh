@@ -1,6 +1,6 @@
 #!/bin/bash
 # VPS 性能快速检测脚本 v0.1.2
-# by tj 机组(teijiang,远古巨瘦,钻舰队长,鸡贼王，石巨人,牛头人)带领claude、dp3、哈机密h 出品
+# by tj 机组(teijiang,远古巨瘦-稀烂货,钻舰队长-钻石硬盘,鸡贼王-CPU折中、硬盘内存差，石磨盘-石头硬盘,半马人-CPU、硬盘、内存折中,猎豹-CPU、硬盘强悍,牛头人-三项都强)带领claude、dp3出品
 # CPU 项改为 cpubench（Go）。综合指数是五项 ops/s 的几何平均，不是 GB5；拿到对照机器后再校准。
 
 # 仅在交互终端启用颜色，重定向输出及 NO_COLOR 环境下保持纯文本。
@@ -18,8 +18,7 @@ section() {
 }
 
 printf '%s%s%s\n' "$COLOR_TITLE" '========== 站长 VPS 性能检测 v0.4 ==========' "$COLOR_RESET"
-printf '  检测项目：磁盘 / CPU / 内存 / 稳定性 / 资源争用\n'
-printf '  预计耗时：约 90 秒；CPU 每项 %s，重复 %s 次\n' "${CPU_BENCH_DURATION:-1s}" "${CPU_BENCH_REPS:-3}"
+printf '  将依次检测：系统、磁盘、CPU、内存、稳定性，最后给出人话结论（约 90 秒）\n'
  
 # 全局变量
 declare -gi DISK_IOPS=0
@@ -35,7 +34,13 @@ declare -g CPU_SCALE="0"
 declare -g CPU_GB5_SINGLE_EST="0"
 declare -g CPU_GB5_MULTI_EST="0"
 declare -g STEAL_PCT="0"
+declare -g CPU_CV_PCT="0"
 declare -gi CPU_BENCH_OK=0
+declare -g VIRT_TYPE="未知"
+declare -g CPU_MODEL="未知"
+declare -gi INTERRUPT_RATE=0
+declare -gi INTERRUPT_STATUS=0
+declare -gi CRITICAL_IRQS=0
 # 每项时长和重复次数。例：CPU_BENCH_DURATION=2s CPU_BENCH_REPS=1 bash benchx.sh
 declare -g CPU_BENCH_DURATION="${CPU_BENCH_DURATION:-1s}"
 declare -gi CPU_BENCH_REPS="${CPU_BENCH_REPS:-3}"
@@ -98,7 +103,7 @@ build_cpubench() {
 
     url="${CPUBENCH_BASE_URL%/}/cpubench-linux-${arch}"
     tmp="${bin}.download.$$"
-    echo "  [准备] 下载 cpubench（Linux ${arch}）: ${url}"
+    echo "  [准备] 正在获取 CPU 测速程序..."
     rm -f "$bin" "$tmp"
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL --retry 2 --connect-timeout 20 -o "$tmp" "$url" || {
@@ -187,30 +192,29 @@ detect_virtualization() {
         fi
     fi
     
-    echo "  虚拟化技术 : $virt_type"
+    VIRT_TYPE="$virt_type"
+    echo "  架构类型 : $virt_type"
 }
 
 # ==================== 1. 磁盘IO性能测试 ====================
 test_disk_performance() {
-    section "磁盘测试"
+    section "磁盘测速"
     local test_file="/tmp/wp_io_test.bin"
     local result_file="/tmp/fio_result.json"
-    
+    local io_read_note io_write_note
+
     DISK_READ_OK=0
     DISK_WRITE_OK=0
     DISK_WRITE_MBPS=0
-    # 清理可能的旧文件
     rm -f "$test_file" "$result_file" 2>/dev/null
-    
-    # 建站典型IO密集型模式：4K随机读写 + 64K顺序写
-    echo "  [测试] 4K 随机读取（数据库查询模式）..."
+
+    echo "  [1/2] 测随机读取（模拟数据库查询）..."
     if fio --name=wp_db_read --filename="$test_file" --rw=randread --bs=4k \
         --size=200M --runtime=8 --direct=1 --numjobs=4 --group_reporting \
         --output-format=json --output="$result_file" >/dev/null 2>&1; then
         DISK_READ_OK=1
     fi
-    
-    # 改进的解析逻辑
+
     local read_iops=0
     if [[ -f "$result_file" ]]; then
         if command -v jq &>/dev/null; then
@@ -223,13 +227,13 @@ test_disk_performance() {
     [[ "$read_iops" -gt 0 ]] || DISK_READ_OK=0
 
     rm -f "$result_file"
-    echo "  [测试] 64K 顺序写入（媒体上传模式）..."
+    echo "  [2/2] 测顺序写入（模拟文件/图片上传）..."
     if fio --name=wp_media_write --filename="$test_file" --rw=write --bs=64k \
         --size=200M --runtime=5 --direct=1 --numjobs=2 --group_reporting \
         --output-format=json --output="$result_file" >/dev/null 2>&1; then
         DISK_WRITE_OK=1
     fi
-    
+
     local write_bw=0
     if [[ -f "$result_file" ]]; then
         if command -v jq &>/dev/null; then
@@ -240,51 +244,66 @@ test_disk_performance() {
     fi
     [[ -z "$write_bw" ]] || ! [[ "$write_bw" =~ ^[0-9]+$ ]] && write_bw=0
     [[ "$write_bw" -gt 0 ]] || DISK_WRITE_OK=0
-    
-    # 计算写入带宽（MB/s）
+
     local write_mbps=$((write_bw / 1024))
     DISK_WRITE_MBPS=$write_mbps
-    # 综合IO评分（模拟GB5存储分数）
     DISK_IOPS=$((read_iops + write_bw / 100))
-    
-    # 使用人类可读的单位输出
+
     read_iops_formatted=$(format_number "$read_iops")
     write_mbps_formatted=$(format_number "$write_mbps")
-    
-    # 使用字符串存储综合评分
     DISK_IOPS_STR=$read_iops
+
     if (( DISK_READ_OK )); then
-        echo "  4K 随机读取 : ${read_iops_formatted} IOPS"
+        if (( read_iops > 100000 )); then
+            io_read_note="极快（多为宿主机内存缓存或高端 NVMe）"
+        elif (( read_iops > 10000 )); then
+            io_read_note="优秀（NVMe 水平，建站数据库无压力）"
+        elif (( read_iops > 3000 )); then
+            io_read_note="够用（常见 SSD 水平）"
+        elif (( read_iops > 1000 )); then
+            io_read_note="偏慢（高并发查库可能卡顿）"
+        else
+            io_read_note="较差（类似机械盘或被严重限速）"
+        fi
+        echo "  随机读取 : ${read_iops_formatted} IOPS —— ${io_read_note}"
     else
-        echo "  4K 随机读取 : 测试失败"
-    fi
-    if (( DISK_WRITE_OK )); then
-        echo "  64K 顺序写入: ${write_mbps_formatted} MB/s (${write_bw} KB/s)"
-    else
-        echo "  64K 顺序写入: 测试失败"
-    fi
-    if (( DISK_READ_OK && DISK_WRITE_OK )); then
-        echo "  综合 IO 评分: $(format_number "$DISK_IOPS")"
+        echo "  随机读取 : 测试失败"
     fi
 
-    # 清理临时文件
+    if (( DISK_WRITE_OK )); then
+        if (( write_mbps > 1000 )); then
+            io_write_note="极快（可能含缓存加速）"
+        elif (( write_mbps > 500 )); then
+            io_write_note="优秀（大文件/媒体上传很快）"
+        elif (( write_mbps > 200 )); then
+            io_write_note="良好（日常建站够用）"
+        elif (( write_mbps > 50 )); then
+            io_write_note="偏慢（大备份或上传耗时较长）"
+        else
+            io_write_note="很慢（明显被限速或硬盘老化）"
+        fi
+        echo "  顺序写入 : ${write_mbps_formatted} MB/s —— ${io_write_note}"
+    else
+        echo "  顺序写入 : 测试失败"
+    fi
+
     rm -f "$test_file" "$result_file" 2>/dev/null
 } 	
 # ==================== 2. CPU性能测试 ====================
 test_cpu_performance() {
-    section "CPU 测试"
+    section "CPU 测速"
 
-    local cpu_model cpu_mhz physical eff cv go_ver name single multi scale json bench_cpus change_pct gm4_single gm4_multi gm4_scale
+    local cpu_model cpu_mhz physical eff cv go_ver json bench_cpus change_pct gm4_single gm4_multi gm4_scale steal_note cv_note eff_note gb5_single_note
     cpu_model=$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//')
     [[ -z "$cpu_model" ]] && cpu_model="未知"
+    CPU_MODEL="$cpu_model"
     cores=$(nproc 2>/dev/null || echo 1)
     [[ "$cores" =~ ^[0-9]+$ ]] || cores=1
     [[ "$cores" -lt 1 ]] && cores=1
     cpu_mhz=$(grep -m1 "cpu MHz" /proc/cpuinfo | awk '{print $4}' | cut -d. -f1)
     [[ -z "$cpu_mhz" ]] && cpu_mhz="未知"
 
-    echo "  CPU 型号 : $cpu_model"
-    echo "  逻辑核心 : $cores    频率: ${cpu_mhz} MHz"
+    echo "  处理器   : $cpu_model（${cores} 核 / ${cpu_mhz} MHz）"
     physical=$(awk '
         /^physical id/ { id = $NF; ids[id] = 1 }
         /^cpu cores/   { if (id == "") id = "x"; cores[id] = $NF }
@@ -295,9 +314,8 @@ test_cpu_performance() {
         }
     ' /proc/cpuinfo)
     if [[ "$physical" =~ ^[0-9]+$ && "$physical" -gt 0 && "$physical" -ne "$cores" ]]; then
-        echo "  物理核心约 : $physical（超线程可能使扩展比低于逻辑核心数）"
+        echo "  核心说明 : 约 ${physical} 物理核 / ${cores} 线程（多线程满载效率会低于 100%）"
     fi
-    echo "  指针追踪内存占用: 约 $((cores * 8)) MB（多核）"
 
     CPU_BENCH_OK=0
     if ! build_cpubench; then
@@ -305,8 +323,7 @@ test_cpu_performance() {
         return
     fi
 
-    echo "  测试参数: 每项 ${CPU_BENCH_DURATION}，重复 ${CPU_BENCH_REPS} 次取中位数"
-    echo "  自定义示例: CPU_BENCH_DURATION=2s CPU_BENCH_REPS=1 bash benchx.sh"
+    echo "  [测试] 正在运行 5 项建站负载跑分（每项 ${CPU_BENCH_DURATION}，测 ${CPU_BENCH_REPS} 轮取中位数）..."
     if ! json=$(/tmp/cpubench -d "$CPU_BENCH_DURATION" -reps "$CPU_BENCH_REPS" -json); then
         echo "  [失败] cpubench 运行失败"
         return
@@ -324,25 +341,6 @@ test_cpu_performance() {
         return
     fi
 
-    echo
-    if (( bench_cpus == 1 )); then
-        echo "  基准明细（两组均为单线程，每组取中位数；单位 ops/s）"
-        printf '  %-16s %12s %12s\n' "Workload" "Group 1" "Group 2"
-    else
-        echo "  基准明细（Single: 单核，Multi: 多核，Scale: 扩展比；单位 ops/s）"
-        printf '  %-16s %12s %12s %8s\n' "Workload" "Single" "Multi" "Scale"
-    fi
-    for name in hash_lookup string_render pointer_chase json_roundtrip branchy_parse; do
-        single=$(jq -r --arg n "$name" '.results[$n].single' <<<"$json")
-        multi=$(jq -r --arg n "$name" '.results[$n].multi' <<<"$json")
-        scale=$(jq -r --arg n "$name" '.results[$n].scale' <<<"$json")
-        if (( bench_cpus == 1 )); then
-            printf '  %-16s %12.0f %12.0f\n' "$name" "$single" "$multi"
-        else
-            printf '  %-16s %12.0f %12.0f %7.2fx\n' "$name" "$single" "$multi" "$scale"
-        fi
-    done
-
     CPU_SINGLE_SCORE=$(jq -r '.single_geomean | floor' <<<"$json")
     CPU_MULTI_SCORE=$(jq -r '.multi_geomean | floor' <<<"$json")
     CPU_SCALE=$(awk -v s="$(jq -r '.scale_geomean' <<<"$json")" 'BEGIN { printf "%.4f", s }')
@@ -353,6 +351,7 @@ test_cpu_performance() {
     CPU_GB5_MULTI_EST=$(awk -v g="$gm4_multi" 'BEGIN { printf "%.0f", 0.0065584990 * g }')
     STEAL_PCT=$(awk -v s="$(jq -r '.steal_pct' <<<"$json")" 'BEGIN { printf "%.2f", s }')
     cv=$(awk -v s="$(jq -r '.single_cv_pct' <<<"$json")" 'BEGIN { printf "%.2f", s }')
+    CPU_CV_PCT="$cv"
     go_ver=$(jq -r '.go_version' <<<"$json")
     actual_efficiency="$CPU_SCALE"
     [[ "$CPU_SINGLE_SCORE" =~ ^[0-9]+$ ]] || CPU_SINGLE_SCORE=0
@@ -360,36 +359,58 @@ test_cpu_performance() {
     CPU_BENCH_OK=1
 
     eff=$(awk -v s="$CPU_SCALE" -v c="$cores" 'BEGIN { if (c < 1) c = 1; printf "%.1f", (s / c) * 100 }')
-    echo
-    echo "  综合结果"
-    echo "    单核指数 : $(format_number "$CPU_SINGLE_SCORE") ops/s（五项几何平均，非 GB5）"
-    if (( bench_cpus == 1 )); then
-        change_pct=$(awk -v first="$CPU_SINGLE_SCORE" -v second="$CPU_MULTI_SCORE" 'BEGIN { if (first > 0) printf "%+.2f", (second / first - 1) * 100; else print "无法计算" }')
-        echo "    稳定性   : 第 1 组 $(format_number "$CPU_SINGLE_SCORE") / 第 2 组 $(format_number "$CPU_MULTI_SCORE") ops/s"
-        echo "               第 2 组相对第 1 组变化 ${change_pct}%（每组各项均取中位数）"
+
+    if (( CPU_GB5_SINGLE_EST >= 1900 )); then
+        gb5_single_note="旗舰性能（单核极强，动态建站响应极快）"
+    elif (( CPU_GB5_SINGLE_EST >= 1300 )); then
+        gb5_single_note="主流偏强（建站/PHP/数据库表现良好）"
+    elif (( CPU_GB5_SINGLE_EST >= 800 )); then
+        gb5_single_note="够用水平（中小型站点日常运行足够）"
     else
-        echo "    多核指数 : $(format_number "$CPU_MULTI_SCORE") ops/s（五项几何平均，非 GB5）"
-        echo "    扩展比   : ${CPU_SCALE}x / ${cores} 线程（并行效率 ${eff}%）"
+        gb5_single_note="偏弱水平（高并发或重计算会吃力）"
     fi
-    echo "    CPU steal: ${STEAL_PCT}%（偏高可能表示宿主机争用）"
-    if [[ "$CPU_BENCH_REPS" -gt 1 ]]; then
-        echo "    单核 CV  : ${cv}%（越高表示重复测试波动越大）"
-    fi
-    echo
-    echo "  GB5 估算（仅供参考，非实测）"
-    echo "    单核: $(format_number "$CPU_GB5_SINGLE_EST")（四项 gm4 比例估值）"
+
+    steal_note=$(awk -v s="$STEAL_PCT" 'BEGIN {
+        if (s >= 10) print "严重（宿主机明显抢占 CPU）";
+        else if (s >= 4) print "偏高（邻居较多，偶尔可能被抢 CPU）";
+        else if (s >= 1) print "轻微（有少量争用，日常影响不大）";
+        else print "几乎无抢占（很干净）";
+    }')
+
+    cv_note=$(awk -v c="$cv" 'BEGIN {
+        if (c >= 10) print "波动很大（结果不太稳，可能受邻居抢占）";
+        else if (c >= 5) print "略有波动（算正常小幅起伏）";
+        else print "非常稳定";
+    }')
+
+    echo "  GB5 估算 : 单核约 $(format_number "$CPU_GB5_SINGLE_EST") —— ${gb5_single_note}"
     if (( bench_cpus > 1 )); then
-        echo "    多核: $(format_number "$CPU_GB5_MULTI_EST")（四项 gm4 比例估值，扩展比 ${gm4_scale}x）"
+        echo "             多核约 $(format_number "$CPU_GB5_MULTI_EST")（由四项基准推算，仅供参考）"
+        eff_note=$(awk -v e="$eff" 'BEGIN {
+            if (e >= 85) print "优秀（多核几乎无折损）";
+            else if (e >= 70) print "正常（符合常见虚拟机/超线程表现）";
+            else if (e >= 50) print "偏低（存在一定并行折损或限速）";
+            else print "很低（多核严重受限或争用）";
+        }')
+        echo "  多核扩展 : ${CPU_SCALE}x / ${cores} 核（并行效率 ${eff}% —— ${eff_note}）"
+    else
+        change_pct=$(awk -v first="$CPU_SINGLE_SCORE" -v second="$CPU_MULTI_SCORE" 'BEGIN { if (first > 0) printf "%+.2f", (second / first - 1) * 100; else print "无法计算" }')
+        echo "  前后波动 : 第 2 轮相对第 1 轮 ${change_pct}%（两轮单核复测对比）"
     fi
+    echo "  宿主机抢占(steal): ${STEAL_PCT}% —— ${steal_note}"
+    if [[ "$CPU_BENCH_REPS" -gt 1 ]]; then
+        echo "  测试稳定性(CV)   : ${cv}% —— ${cv_note}"
+    fi
+    echo "  原始基准 : 单核 $(format_number "$CPU_SINGLE_SCORE") / 多核 $(format_number "$CPU_MULTI_SCORE") ops/s（详情见 /tmp/cpubench_result.json）"
 }
 
 # ==================== 3. 内存带宽测试 ====================
 test_memory_bandwidth() {
-    section "内存测试"
-    
+    section "内存测速"
+
     MEMORY_BANDWIDTH=0
-    
-    echo "  [测试] 内存写入带宽..."
+
+    echo "  [测试] 测内存写入带宽..."
     if command -v sysbench &>/dev/null; then
         # 使用sysbench测试内存
         if sysbench memory --memory-block-size=1K --memory-total-size=2G \
@@ -402,7 +423,7 @@ test_memory_bandwidth() {
         fi
         rm -f /tmp/mem_test.log 2>/dev/null
     fi
-    
+
     # 备用方法：使用dd测试
     if [[ $MEMORY_BANDWIDTH -eq 0 ]]; then
         echo "  [备用] 使用 dd 测试内存速度..."
@@ -415,24 +436,33 @@ test_memory_bandwidth() {
                 dd_result=""
                 echo "  [失败] dd 内存测试未完成，结果不计入评估"
             fi
-            
+
             if [[ "$dd_result" =~ ^[0-9.]+\ GB/s ]]; then
                 local gb_speed=$(echo "$dd_result" | awk '{print $1}')
                 MEMORY_BANDWIDTH=$(echo "$gb_speed * 1024" | bc | cut -d. -f1)
             elif [[ "$dd_result" =~ ^[0-9.]+\ MB/s ]]; then
                 MEMORY_BANDWIDTH=$(echo "$dd_result" | awk '{print $1}' | cut -d. -f1)
             fi
-            
+
             rm -f "$temp_file" 2>/dev/null
         fi
     fi
-    
+
     if [[ $MEMORY_BANDWIDTH -gt 0 ]]; then
-        # 转换为GB/s
-        local mem_gbs=$(awk -v m="$MEMORY_BANDWIDTH" 'BEGIN { printf "%.2f", m / 1024 }')
-        echo "  内存带宽: $(format_number "$MEMORY_BANDWIDTH") MB/s (${mem_gbs} GB/s)"
+        local mem_gbs mem_note
+        mem_gbs=$(awk -v m="$MEMORY_BANDWIDTH" 'BEGIN { printf "%.2f", m / 1024 }')
+        if (( MEMORY_BANDWIDTH > 15 * 1024 )); then
+            mem_note="优秀（高带宽 DDR4/DDR5，大流量缓存很快）"
+        elif (( MEMORY_BANDWIDTH > 8 * 1024 )); then
+            mem_note="良好（常见虚拟机正常水平，够用）"
+        elif (( MEMORY_BANDWIDTH > 3 * 1024 )); then
+            mem_note="一般（带宽略偏低，高并发内存读写会慢些）"
+        else
+            mem_note="偏慢（可能受限制或通道较少）"
+        fi
+        echo "  内存带宽 : ${mem_gbs} GB/s（$(format_number "$MEMORY_BANDWIDTH") MB/s）—— ${mem_note}"
     else
-        echo "  内存带宽: 无法检测"
+        echo "  内存带宽 : 无法检测"
     fi
 }
 
@@ -460,8 +490,8 @@ test_interrupt_stability() {
     local after_total=$(awk 'NR>1 && NF>2 {for(i=2;i<=NF-3;i++) if($i~/^[0-9]+$/) sum+=$i} END{print sum+0}' "$after_file")
     
     local interrupt_rate=$(( (after_total - before_total) / 5 ))
-    echo "  中断频率: $(format_number "$interrupt_rate") 次/秒"
-    
+    INTERRUPT_RATE=$interrupt_rate
+
     # 分析异常中断
     local critical_irqs=0
     if [[ -f "$before_file" && -f "$after_file" ]]; then
@@ -477,24 +507,28 @@ test_interrupt_stability() {
             if [[ -n "$before_count" && -n "$after_count" && "$after_count" -gt "$before_count" ]]; then
                 local diff=$((after_count - before_count))
                 if [[ $diff -gt 2000 ]]; then
-                    echo "  [警告] IRQ $irq 异常活跃: $diff 次中断"
+                    echo "  [注意] IRQ $irq 触发较多: $diff 次"
                     critical_irqs=$((critical_irqs + 1))
                 fi
             fi
         done < <(tail -n +2 "$after_file")
     fi
-    
+
+    CRITICAL_IRQS=$critical_irqs
     rm -f "$before_file" "$after_file" "/tmp/loadtest" 2>/dev/null
-    
+
     # 稳定性评级
     if [[ $critical_irqs -gt 3 ]]; then
-        echo "  测试结果: 系统不稳定，检测到 $critical_irqs 个异常中断源"
+        INTERRUPT_STATUS=2
+        echo "  稳定情况 : 异常（发现 $critical_irqs 个高频硬件中断，中断 $(format_number "$interrupt_rate") 次/秒）"
         return 2
     elif [[ $interrupt_rate -gt 100000 ]]; then
-        echo "  测试结果: 系统负载偏高，中断频率 > 10 万次/秒"
+        INTERRUPT_STATUS=1
+        echo "  稳定情况 : 偏忙（中断频率 $(format_number "$interrupt_rate") 次/秒，负载较高）"
         return 1
     else
-        echo "  测试结果: 系统稳定，中断处理正常"
+        INTERRUPT_STATUS=0
+        echo "  稳定情况 : 正常（中断 $(format_number "$interrupt_rate") 次/秒，无异常抖动）"
         return 0
     fi
 }
@@ -533,123 +567,114 @@ test_network_latency() {
 
 # ==================== 6. 超售程度评估 ====================
 assess_overselling() {
-    section "资源争用评估"
+    section "综合体检结论"
 
     # 最严重的有效指标决定综合等级，低值仅表示风险，不单独证明超售。
     local severity=0 reasons="" missing=0 efficiency_percent steal_level mem_gbs
+
     if [[ "$CPU_BENCH_OK" -eq 1 ]]; then
         efficiency_percent=$(awk -v s="$actual_efficiency" -v c="$cores" 'BEGIN { if (c < 1) c = 1; printf "%d", s / c * 100 }')
         [[ "$efficiency_percent" =~ ^[0-9]+$ ]] || efficiency_percent=0
         if [[ "$cores" -gt 1 ]]; then
-            echo "  CPU扩展效率: ${efficiency_percent}%（scale ${actual_efficiency} / ${cores} 线程）"
             if (( efficiency_percent < 50 )); then
-                echo "  CPU扩展效率: 很低，可能限速、争用或受超线程影响"
                 (( severity < 3 )) && severity=3
-                reasons="${reasons} CPU扩展效率过低;"
+                reasons="${reasons} 多核扩展效率很低（${efficiency_percent}%），多核性能可能被限速或争用;"
             elif (( efficiency_percent < 70 )); then
-                echo "  CPU扩展效率: 偏低，可能限速、争用或受超线程影响"
                 (( severity < 2 )) && severity=2
-                reasons="${reasons} CPU扩展效率偏低;"
+                reasons="${reasons} 多核扩展效率偏低（${efficiency_percent}%），可能受超线程或争用影响;"
             elif (( efficiency_percent < 85 )); then
-                echo "  CPU扩展效率: 一般，可能受超线程或资源争用影响"
                 (( severity < 1 )) && severity=1
-                reasons="${reasons} CPU扩展效率一般;"
-            else
-                echo "  CPU扩展效率: 良好"
+                reasons="${reasons} 多核扩展效率一般（${efficiency_percent}%），常见于开启超线程的虚拟机;"
             fi
         fi
-        echo "  CPU steal: ${STEAL_PCT}%"
         steal_level=$(awk -v s="${STEAL_PCT:-0}" 'BEGIN { if (s >= 10) print 3; else if (s >= 4) print 2; else print 0 }')
         if (( steal_level == 3 )); then
-            echo "  steal 很高 - 宿主机 CPU 争用严重，可能超售"
             (( severity < 3 )) && severity=3
-            reasons="${reasons} CPU steal 很高;"
+            reasons="${reasons} 宿主机抢占 CPU 严重（steal ${STEAL_PCT}%），高度怀疑超售;"
         elif (( steal_level == 2 )); then
-            echo "  steal 偏高 - 宿主机 CPU 可能存在争用"
             (( severity < 2 )) && severity=2
-            reasons="${reasons} CPU steal 偏高;"
+            reasons="${reasons} 宿主机 CPU 存在一定抢占（steal ${STEAL_PCT}%）;"
         fi
     else
-        echo "  CPU 基准未完成，跳过 CPU 评估"
         missing=1
     fi
 
     if (( MEMORY_BANDWIDTH > 0 )); then
         mem_gbs=$(awk -v m="$MEMORY_BANDWIDTH" 'BEGIN { printf "%.2f", m / 1024 }')
         if (( MEMORY_BANDWIDTH <= 3 * 1024 )); then
-            echo "  内存带宽: 较低 (${mem_gbs} GB/s) - 可能存在资源限制或争用"
             (( severity < 3 )) && severity=3
-            reasons="${reasons} 内存带宽较低;"
+            reasons="${reasons} 内存带宽很低（${mem_gbs} GB/s），可能存在明显限速或争用;"
         elif (( MEMORY_BANDWIDTH <= 8 * 1024 )); then
-            echo "  内存带宽: 一般 (${mem_gbs} GB/s)"
             (( severity < 2 )) && severity=2
-            reasons="${reasons} 内存带宽一般;"
+            reasons="${reasons} 内存带宽偏低（${mem_gbs} GB/s）;"
         elif (( MEMORY_BANDWIDTH <= 15 * 1024 )); then
-            echo "  内存带宽: 良好 (${mem_gbs} GB/s)"
             (( severity < 1 )) && severity=1
-            reasons="${reasons} 内存带宽偏低;"
-        else
-            echo "  内存带宽: 良好 (${mem_gbs} GB/s)"
+            reasons="${reasons} 内存带宽 ${mem_gbs} GB/s（普通虚拟机常见水平，低于物理机直通）;"
         fi
     else
-        echo "  内存带宽未测得，跳过评估"
         missing=1
     fi
 
     if (( DISK_READ_OK )); then
         if (( DISK_IOPS_STR <= 1000 )); then
-            echo "  数据库查询性能: 较低 (${read_iops_formatted} IOPS) - 可能存在限制或争用"
             (( severity < 3 )) && severity=3
-            reasons="${reasons} 随机读 IOPS 较低;"
+            reasons="${reasons} 硬盘随机读很慢（${read_iops_formatted} IOPS），数据库/建站易卡顿;"
         elif (( DISK_IOPS_STR <= 3000 )); then
-            echo "  数据库查询性能: 一般 (${read_iops_formatted} IOPS)"
             (( severity < 2 )) && severity=2
-            reasons="${reasons} 随机读 IOPS 一般;"
+            reasons="${reasons} 硬盘随机读偏慢（${read_iops_formatted} IOPS）;"
         elif (( DISK_IOPS_STR <= 10000 )); then
-            echo "  数据库查询性能: 良好 (${read_iops_formatted} IOPS)"
             (( severity < 1 )) && severity=1
-            reasons="${reasons} 随机读 IOPS 偏低;"
-        else
-            echo "  数据库查询性能: 优秀 (${read_iops_formatted} IOPS)"
+            reasons="${reasons} 硬盘随机读 ${read_iops_formatted} IOPS（入门 SSD 水平）;"
         fi
     else
-        echo "  随机读未测得，跳过评估"
         missing=1
     fi
 
     if (( DISK_WRITE_OK )); then
         if (( DISK_WRITE_MBPS <= 50 )); then
-            echo "  媒体上传性能: 很低 (${write_mbps_formatted} MB/s) - 可能存在限制或争用"
             (( severity < 3 )) && severity=3
-            reasons="${reasons} 顺序写入速度很低;"
+            reasons="${reasons} 硬盘写入很慢（${write_mbps_formatted} MB/s），存在明显限速;"
         elif (( DISK_WRITE_MBPS <= 200 )); then
-            echo "  媒体上传性能: 较低 (${write_mbps_formatted} MB/s) - 可能存在限制或争用"
             (( severity < 2 )) && severity=2
-            reasons="${reasons} 顺序写入速度较低;"
-        elif (( DISK_WRITE_MBPS <= 500 )); then
-            echo "  媒体上传性能: 良好 (${write_mbps_formatted} MB/s)"
-        else
-            echo "  媒体上传性能: 优秀 (${write_mbps_formatted} MB/s)"
+            reasons="${reasons} 硬盘写入偏慢（${write_mbps_formatted} MB/s）;"
         fi
     else
-        echo "  顺序写未测得，跳过评估"
         missing=1
     fi
 
-    local oversell_level
+    local oversell_level summary_advice
     case "$severity" in
-        3) oversell_level="严重资源争用或限制风险（疑似严重超售）" ;;
-        2) oversell_level="中度资源争用或限制风险" ;;
-        1) oversell_level="轻度资源争用或限制风险" ;;
-        *) if (( missing )); then oversell_level="数据不完整，无法确定"; else oversell_level="未发现明显异常"; fi ;;
+        3)
+            oversell_level="🔴 高风险：疑似严重超售或硬件/IO 限速明显"
+            summary_advice="不建议放高并发或对延迟敏感的生产业务。"
+            ;;
+        2)
+            oversell_level="🟠 中等风险：部分指标偏弱或存在资源争用"
+            summary_advice="放轻量站点一般够用，高并发前建议再复测。"
+            ;;
+        1)
+            oversell_level="🟡 轻微折损：整体正常，个别项略低于物理机"
+            summary_advice="属于虚拟机常见水平，建站/日常使用基本不受影响。"
+            ;;
+        *)
+            if (( missing )); then
+                oversell_level="⚪ 数据不完整，无法得出完整结论"
+                summary_advice="部分项目未能完成测试，建议检查依赖或磁盘空间后重跑。"
+            else
+                oversell_level="🟢 状态优秀：未发现明显超售或限速"
+                summary_advice="各项指标充裕，适合生产建站使用。"
+            fi
+            ;;
     esac
-    printf '\n%s  综合结论: %s%s\n' "$COLOR_TITLE" "$oversell_level" "$COLOR_RESET"
+
+    printf '%s  综合评价 : %s%s\n' "$COLOR_TITLE" "$oversell_level" "$COLOR_RESET"
+    echo "  使用建议 : $summary_advice"
     if [[ -n "$reasons" ]]; then
-        echo "  触发指标:"
-        printf '%s\n' "$reasons" | tr ';' '\n' | awk 'NF { sub(/^ +/, ""); print "    - " $0 }'
+        echo "  扣分原因 :"
+        printf '%s\n' "$reasons" | tr ';' '\n' | awk 'NF { sub(/^ +/, ""); print "    · " $0 }'
     fi
-    (( missing )) && echo "  部分测试未完成，综合判断可能不完整"
-    echo "  注：按最严重的有效指标判级；低带宽或扩展效率也可能由规格限制、硬件或测试条件造成。"
+    (( missing )) && echo "  补充提示 : 部分项目未能完成，综合判断可能不完整。"
+    return 0
 }
 
 testc() {
