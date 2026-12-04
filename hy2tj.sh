@@ -136,14 +136,19 @@ EOF
 }
 
 write_config() {
-  local tls_block obfs_block quoted_auth quoted_obfs listen_port
+  local tls_block obfs_block quoted_auth quoted_obfs quoted_domain quoted_email quoted_acme_dir listen_port
   quoted_auth="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$AUTH")" || return 1
   quoted_obfs="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "${OBFS:-}")" || return 1
   if [ "$CERT_MODE" = "acme" ]; then
+    [ -n "${DOMAIN:-}" ] && [ -n "${EMAIL:-}" ] || { echo "ACME 域名和邮箱不能为空"; return 1; }
+    quoted_domain="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$DOMAIN")" || return 1
+    quoted_email="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$EMAIL")" || return 1
+    quoted_acme_dir="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$BASE/acme")" || return 1
     tls_block="acme:
   domains:
-    - ${DOMAIN}
-  email: ${EMAIL}"
+    - ${quoted_domain}
+  email: ${quoted_email}
+  dir: ${quoted_acme_dir}"
   else
     tls_block="tls:
   cert: /etc/hysteria/cert.crt
@@ -355,8 +360,9 @@ install_hysteria() {
 
   if [ "$in_cert" = "2" ]; then
     CERT_MODE="acme"
+    echo "ACME 自动签发与续期要求：域名解析到本机，且公网 TCP 80 或 TCP 443 可达。"
     read -r -p "已解析到本机的域名: " DOMAIN
-    [ -n "$DOMAIN" ] || { echo "域名不能为空"; exit 1; }
+    DOMAIN="$(hy2_normalize_acme_domain "$DOMAIN")" || return 1
     read -r -p "ACME 邮箱 [admin@${DOMAIN}]: " EMAIL
     EMAIL="${EMAIL:-admin@${DOMAIN}}"
     SNI="$DOMAIN"
@@ -395,6 +401,9 @@ install_hysteria() {
   sleep 1
   if ! systemctl is-active --quiet hysteria.service; then
     echo "服务未能正常运行，请检查菜单 7 的日志。"
+    if [ "$CERT_MODE" = acme ]; then
+      echo "ACME 签发失败时，请确认域名 DNS 指向本机且公网 TCP 80/443 可达。"
+    fi
     return 1
   fi
   systemctl --no-pager --full status hysteria.service || true
@@ -860,11 +869,12 @@ PY
 }
 
 switch_cert() {
-  load_meta
+  local in_domain in_email
+  load_meta || return 1
   echo "1 自签 www.bing.com"
   echo "2 ACME 域名证书"
   echo "0 返回上级菜单"
-  read -r -p "选择: " op || return
+  read -r -p "选择: " op || return 1
   if [[ "$op" = 0 || "$op" = q || "$op" = Q || -z "$op" ]]; then
     return 125
   elif [ "$op" = "1" ]; then
@@ -872,22 +882,32 @@ switch_cert() {
     SNI="$SNI_DEFAULT"
     DOMAIN=""
     EMAIL=""
-    make_self_cert
+    make_self_cert || return 1
   elif [ "$op" = "2" ]; then
-    read -r -p "已解析到本机的域名: " DOMAIN
-    read -r -p "邮箱: " EMAIL
-    [ -n "$DOMAIN" ] && [ -n "$EMAIL" ] || { echo "域名和邮箱不能空"; exit 1; }
+    echo "ACME 自动签发与续期要求：域名解析到本机，且公网 TCP 80 或 TCP 443 可达。"
+    read -r -p "已解析到本机的域名: " in_domain || return 1
+    DOMAIN="$(hy2_normalize_acme_domain "$in_domain")" || return 1
+    read -r -p "ACME 邮箱 [admin@${DOMAIN}]: " in_email || return 1
+    EMAIL="${in_email:-admin@${DOMAIN}}"
     CERT_MODE="acme"
     SNI="$DOMAIN"
     IP="$DOMAIN"
   else
     echo "无效选项"
-    exit 1
+    return 1
   fi
-  save_meta
-  write_config
-  write_clients
-  restart_svc
+  if ! save_meta || ! write_config || ! write_clients || ! restart_svc; then
+    echo "证书配置应用失败，请检查菜单 7 的日志。"
+    return 1
+  fi
+  sleep 1
+  if ! systemctl is-active --quiet hysteria.service; then
+    echo "证书切换后服务未能正常运行，请检查菜单 7 的日志。"
+    if [ "$CERT_MODE" = acme ]; then
+      echo "请确认域名 DNS 指向本机且公网 TCP 80/443 可达。"
+    fi
+    return 1
+  fi
   show_info
 }
 hy2_menu() {
@@ -971,6 +991,16 @@ except (ValueError, UnicodeError) as e:
     print('服务器地址无效：%s' % e, file=sys.stderr)
     sys.exit(1)
 PY
+}
+
+hy2_normalize_acme_domain() {
+  local domain
+  domain="$(mieru_normalize_address "$1")" || return 1
+  if python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "$domain" >/dev/null 2>&1; then
+    echo "ACME 证书必须使用域名，不能使用 IP 地址" >&2
+    return 1
+  fi
+  printf '%s\n' "${domain,,}"
 }
 
 mieru_detect_address() {
