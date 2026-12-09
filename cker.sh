@@ -385,7 +385,7 @@ choose_purge() {
     echo
     echo "已安装的内核包。输入编号删除，多个用空格或逗号，直接回车取消:"
     awk -v run="$(uname -r)" '{
-        mark = index($0, run) ? "  <-- 当前内核" : ""
+        mark = ($0 == "linux-image-" run) ? "  <-- 当前内核" : ""
         printf "  [%d] %s%s\n", NR, $0, mark
     }' "$list_file"
     printf "删除哪些: "
@@ -423,15 +423,32 @@ choose_purge() {
     if grep -qxF "$running_image" "$chosen_file"; then
         echo "包含当前正在运行的内核。删掉后这次还能跑，再重启就不能回到这个版本。"
     fi
-    confirm "确认删除上面这些包?" "n" || {
-        echo "已取消。"
-        return 1
-    }
-    if ! xargs "$APT_GET" purge -y < "$chosen_file"; then
+    # 选中的包直接删除，不再二次确认。
+    # 同时切换到 noninteractive debconf 并预置 linux-image-<版本>/prerm=true，
+    # 让 linux-check-removal 不弹 whiptail（它的默认值是 false，只切 noninteractive
+    # 会被当成“不删”，所以两个都要做）。
+    if command -v debconf-set-selections >/dev/null 2>&1; then
+        preseed_file="$(mktemp)"
+        grep '^linux-image-' "$chosen_file" 2>/dev/null \
+            | sed 's/^linux-image-//' \
+            | while read -r rel; do
+                [ -n "$rel" ] || continue
+                printf 'linux-image-%s/prerm boolean true\n' "$rel"
+            done > "$preseed_file" || true
+        if [ -s "$preseed_file" ]; then
+            debconf-set-selections < "$preseed_file" || true
+        fi
+        rm -f "$preseed_file"
+    fi
+    if ! DEBIAN_FRONTEND=noninteractive xargs "$APT_GET" purge -y \
+        -o Dpkg::Options::=--force-confdef \
+        -o Dpkg::Options::=--force-confold < "$chosen_file"; then
         echo "删除失败。" >&2
         return 1
     fi
-    "$APT_GET" autoremove -y || true
+    DEBIAN_FRONTEND=noninteractive "$APT_GET" autoremove -y \
+        -o Dpkg::Options::=--force-confdef \
+        -o Dpkg::Options::=--force-confold || true
     echo "删除完成。"
 }
 
@@ -475,15 +492,39 @@ switch_boot_kernel() {
 
     echo
     echo "切换下次启动到哪个内核:"
-    awk -v run="linux-image-$(uname -r)" '{
-        mark = ($0 == run) ? "  <-- 正在运行" : ""
-        printf "  [%d] %s%s\n", NR, $0, mark
-    }' "$list_file"
-    printf "请输入编号，直接回车不切换: "
-    read -r index || return 1
-    if [ -z "$index" ]; then
-        echo "未切换启动项。"
-        return 0
+    current_default=""
+    if [ -r /etc/default/grub ]; then
+        current_default="$(grep -m1 '^GRUB_DEFAULT=' /etc/default/grub 2>/dev/null || true)"
+    fi
+    echo "  运行内核: $(uname -r)"
+    if [ -n "$current_default" ]; then
+        echo "  当前配置: $current_default"
+    else
+        echo "  当前配置: 未找到 GRUB_DEFAULT"
+    fi
+    only_pkg=""
+    if [ "$(awk 'END {print NR}' "$list_file")" -le 1 ]; then
+        only_pkg="$(head -n 1 "$list_file")"
+        if [ "${only_pkg#linux-image-}" = "$(uname -r)" ]; then
+            echo "  已安装内核只剩 $only_pkg，它就是当前运行内核。"
+            echo "  不需要切换（GRUB_DEFAULT 不动）。"
+            return 0
+        fi
+    fi
+    if [ -n "$only_pkg" ]; then
+        index=1
+        echo "  只剩一个内核，自动选中: $only_pkg"
+    else
+        awk -v run="linux-image-$(uname -r)" '{
+            mark = ($0 == run) ? "  <-- 正在运行" : ""
+            printf "  [%d] %s%s\n", NR, $0, mark
+        }' "$list_file"
+        printf "请输入编号，直接回车不切换: "
+        read -r index || return 1
+        if [ -z "$index" ]; then
+            echo "未切换启动项。"
+            return 0
+        fi
     fi
     case "$index" in
         *[!0-9]*)
@@ -517,18 +558,20 @@ switch_boot_kernel() {
         return 1
     fi
     awk -v entry="$entry" '
-        BEGIN { found = 0 }
+        BEGIN {
+            esc = entry
+            gsub(/"/, "\\\"", esc)
+            found = 0
+        }
         /^GRUB_DEFAULT=/ {
-            gsub(/"/, "\\\\"", entry)
-            print "GRUB_DEFAULT=\"" entry "\""
+            print "GRUB_DEFAULT=\"" esc "\""
             found = 1
             next
         }
         { print }
         END {
             if (!found) {
-                gsub(/"/, "\\\\"", entry)
-                print "GRUB_DEFAULT=\"" entry "\""
+                print "GRUB_DEFAULT=\"" esc "\""
             }
         }
     ' /etc/default/grub > /etc/default/grub.cker.tmp
@@ -612,8 +655,13 @@ main() {
                     tmp_old="$(mktemp)"
                     trap 'rm -f "$tmp_old" "$tmp_old.chosen"' EXIT INT TERM
                     if choose_purge "$tmp_old" "$tmp_old.chosen"; then
-                        switch_boot_kernel "$tmp_old"
+                        echo
+                        echo "包已删完，继续设置下次启动内核。"
+                    else
+                        echo
+                        echo "未删除任何包，仍可设置下次启动内核。"
                     fi
+                    switch_boot_kernel "$tmp_old"
                     exit 0
                     ;;
                 *) echo "无效选择" ;;
