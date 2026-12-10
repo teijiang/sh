@@ -1,14 +1,25 @@
 #!/bin/sh
 
-# Debian kernel switch helper.  v0.1
+# Debian kernel switch helper.  v0.2
 # 查询可用 linux-image 内核包，输入索引安装指定版本，并可选择清理旧内核镜像和 headers（含 -common）。
-# 无参数时先选菜单：1 安装内核，2 自己选包删除并切换启动内核。
+# 无参数时先选菜单：1 装 Debian 源内核，2 删包并切启动内核，3 装 XanMod .deb 内核。
+# 也可用 `sh cker.sh --xanmod` 直接进 XanMod 安装。
 
 
 set -eu
 
 APT_GET="${APT_GET:-apt-get}"
 APT_CACHE="${APT_CACHE:-apt-cache}"
+
+# XanMod 内核（SourceForge 上的 .deb）。要换版本时改这几个变量即可。
+XANMOD_SERIES_DIR="${XANMOD_SERIES_DIR:-lts/6.18.67-xanmod1}"
+XANMOD_RELEASE="${XANMOD_RELEASE:-6.18.67-x64v3-xanmod1}"
+XANMOD_BUILD="${XANMOD_BUILD:-6.18.67-x64v3-xanmod1-0~20261206.g3eb5ab7}"
+XANMOD_ARCH="${XANMOD_ARCH:-amd64}"
+XANMOD_DIR="${XANMOD_DIR:-/var/tmp/cker-xanmod}"
+# 可选：自定义下载前缀（目录形式，脚本会在后面拼上包名），用于镜像/内网源。
+# 例：XANMOD_URL="https://example.com/xanmod" sh cker.sh --xanmod
+XANMOD_URL="${XANMOD_URL:-}"
 
 die() {
     echo "错误: $*" >&2
@@ -582,6 +593,294 @@ switch_boot_kernel() {
     echo "下次启动将使用: $entry"
 }
 
+download_to() {
+    dl_url="$1"
+    dl_out="$2"
+    if command -v curl >/dev/null 2>&1; then
+        if curl -fL --connect-timeout 15 --retry 2 --max-time 900 \
+            -o "$dl_out" "$dl_url"; then
+            [ -s "$dl_out" ] && return 0
+        fi
+    fi
+    if command -v wget >/dev/null 2>&1; then
+        if wget -q --timeout=30 -O "$dl_out" "$dl_url"; then
+            [ -s "$dl_out" ] && return 0
+        fi
+    fi
+    rm -f "$dl_out"
+    return 1
+}
+
+# 真实 .deb 检查：不是 HTML、ar 魔数、control 成员可读、data 成员完整。
+# 只看 dpkg-deb --info 不够：截断/损坏的文件若 control 在前半段仍能通过。
+is_valid_deb() {
+    vd_file="$1"
+    [ -s "$vd_file" ] || return 1
+    [ "$(wc -c < "$vd_file")" -ge 1024 ] || return 1
+    [ "$(head -c 8 "$vd_file")" = "!<arch>" ] || return 1
+    if head -c 512 "$vd_file" | grep -qi '<!doctype\|<html' ; then
+        return 1
+    fi
+    command -v dpkg-deb >/dev/null 2>&1 || return 0
+    dpkg-deb --info "$vd_file" >/dev/null 2>&1 || return 1
+    # --contents 会真正读完所有 ar 成员，能抳出截断包。
+    if ! dpkg-deb --contents "$vd_file" >/dev/null 2>&1; then
+        return 1
+    fi
+    return 0
+}
+
+xanmod_package_name() {
+    case "$1" in
+        image) printf 'linux-image-%s_%s_%s.deb\n' "$XANMOD_RELEASE" "$XANMOD_BUILD" "$XANMOD_ARCH" ;;
+        headers) printf 'linux-headers-%s_%s_%s.deb\n' "$XANMOD_RELEASE" "$XANMOD_BUILD" "$XANMOD_ARCH" ;;
+        libc) printf 'linux-libc-dev_%s_%s.deb\n' "$XANMOD_BUILD" "$XANMOD_ARCH" ;;
+    esac
+}
+
+xanmod_fetch() {
+    xf_kind="$1"
+    xf_name="$(xanmod_package_name "$xf_kind")"
+    xf_dest="$XANMOD_DIR/$xf_name"
+
+    if [ -s "$xf_dest" ] && is_valid_deb "$xf_dest"; then
+        printf '%s\n' "$xf_dest"
+        return 0
+    fi
+    if [ -s "$xf_dest" ]; then
+        echo "  缓存文件无效（可能是上次的网页/截断包），删除重下: $xf_dest" >&2
+        rm -f "$xf_dest"
+    fi
+
+    xf_path="project/xanmod/releases/$XANMOD_SERIES_DIR/$XANMOD_RELEASE/$xf_name"
+    for xf_base in \
+        ${XANMOD_URL:+"$XANMOD_URL/$xf_name"} \
+        "https://altushost-swe.dl.sourceforge.net/$xf_path?viasf=1" \
+        "https://master.dl.sourceforge.net/$xf_path?viasf=1&use_mirror=autoselect" \
+        "https://downloads.sourceforge.net/$xf_path?viasf=1" \
+        "https://sourceforge.net/projects/xanmod/files/releases/$XANMOD_SERIES_DIR/$XANMOD_RELEASE/$xf_name/download"; do
+        echo "  下载 $xf_name" >&2
+        if download_to "$xf_base" "$xf_dest" && is_valid_deb "$xf_dest"; then
+            printf '%s\n' "$xf_dest"
+            return 0
+        fi
+        if [ -s "$xf_dest" ]; then
+            echo "  该链接返回的不是完整 .deb（大小 $(wc -c < "$xf_dest") 字节），换下一个源" >&2
+        fi
+        rm -f "$xf_dest"
+    done
+
+    return 1
+}
+
+xanmod_cpu_is_v3() {
+    [ -r /proc/cpuinfo ] || return 1
+    for xc_flag in avx2 bmi2 fma movbe; do
+        grep -qm1 " $xc_flag " /proc/cpuinfo || return 1
+    done
+    return 0
+}
+
+# 下载失败时给出可操作的手动补救步骤，而不是只报一句错。
+xanmod_fetch_failed() {
+    xff_kind="$1"
+    xff_name="$(xanmod_package_name "$xff_kind")"
+    echo >&2
+    echo "下载 $xff_kind 失败。两个办法：" >&2
+    echo "  1) 在能访问的机器上下载 $xff_name，" >&2
+    echo "     上传到 $XANMOD_DIR/ 后重跑本脚本（脚本会自动校验并使用）。" >&2
+    echo "  2) 换网络/代理后重试。" >&2
+    return 1
+}
+
+install_xanmod_kernel() {
+    need_cmd dpkg-deb
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+        die "需要 curl 或 wget 来下载内核包"
+    fi
+    if [ "$(dpkg --print-architecture)" != "$XANMOD_ARCH" ]; then
+        die "这个 XanMod 包只支持 $XANMOD_ARCH（当前: $(dpkg --print-architecture)）"
+    fi
+    if ! xanmod_cpu_is_v3; then
+        die "当前 CPU 不支持 x86-64-v3（需要 avx2/bmi2/fma/movbe），请改用 x64v1/x64v2 版本。"
+    fi
+    if [ -d /sys/firmware/efi ] && command -v mokutil >/dev/null 2>&1; then
+        case "$(mokutil --sb-state 2>/dev/null || true)" in
+            *enabled*) echo "警告: Secure Boot 已开启，XanMod 包未签名，可能无法启动。" ;;
+        esac
+    fi
+
+    echo
+    echo "XanMod 内核: $XANMOD_RELEASE（$XANMOD_SERIES_DIR）"
+    echo "下载目录: $XANMOD_DIR"
+    mkdir -p "$XANMOD_DIR" || die "无法创建目录: $XANMOD_DIR"
+
+    xm_image="$(xanmod_fetch image)" || { xanmod_fetch_failed image; return 1; }
+    xm_headers="$(xanmod_fetch headers)" || { xanmod_fetch_failed headers; return 1; }
+
+    xm_libc=""
+    if confirm "是否同时安装 XanMod 的 linux-libc-dev?（会替换 Debian 同名包，通常不需要）" "n"; then
+        xm_libc="$(xanmod_fetch libc || true)"
+        [ -n "$xm_libc" ] || echo "警告: linux-libc-dev 下载失败，跳过。"
+    fi
+
+    echo
+    echo "将安装:"
+    echo "  $xm_image"
+    echo "  $xm_headers"
+    if [ -n "$xm_libc" ]; then
+        echo "  $xm_libc"
+    fi
+    echo "注意: 会保留现有 Debian 内核作为回退，可在 GRUB 菜单里手动选回。"
+    if ! confirm "确认安装这些包?" "y"; then
+        echo "已取消。"
+        return 1
+    fi
+
+    # 本地 .deb 不走 apt-get install ./x.deb：apt 会先 reload 全部索引，
+    # 一个坏档就会报 "Invalid archive member header"，并连带把
+    # "package lists or status file could not be parsed" 一起吐出来。
+    # dpkg -i 只处理本地包，不会重读索引，出问题也能看清是哪个包。
+    xm_install_list="$xm_image $xm_headers"
+    if [ -n "$xm_libc" ]; then
+        xm_install_list="$xm_install_list $xm_libc"
+    fi
+
+    # DKMS 钩子（/etc/kernel/postinst.d/dkms）只要有一个树外模块编译失败就返回
+    # 非零，dpkg 会判整个 linux-image 失败，尽管 vmlinuz/initrd/grub 都正常生成了。
+    # 所以装包期间先移开钩子，装完再单独跑 DKMS，失败只影响模块。
+    disable_dkms_hooks
+    trap 'restore_dkms_hooks' EXIT INT TERM
+
+    xm_install_ok=1
+    # shellcheck disable=SC2086
+    if ! DEBIAN_FRONTEND=noninteractive dpkg -i $xm_install_list; then
+        if [ -f "/boot/vmlinuz-$XANMOD_RELEASE" ]; then
+            echo >&2
+            echo "dpkg 返回非零，但 /boot/vmlinuz-$XANMOD_RELEASE 已生成，内核本体可用。" >&2
+            echo "继续完成配置，DKMS 模块稍后单独处理。" >&2
+            dpkg --configure -a >/dev/null 2>&1 || true
+        else
+            xm_install_ok=0
+        fi
+    fi
+
+    restore_dkms_hooks
+    trap - EXIT INT TERM
+
+    if [ "$xm_install_ok" -eq 0 ]; then
+        echo >&2
+        echo "安装失败，且 /boot/vmlinuz-$XANMOD_RELEASE 未生成。" >&2
+        echo "常见原因: /boot 空间不足、initramfs-tools 报错、包与系统不匹配。" >&2
+        echo "请根据上面的 dpkg 输出处理。" >&2
+        return 1
+    fi
+
+    if ! DEBIAN_FRONTEND=noninteractive "$APT_GET" -f install -y \
+        -o Dpkg::Options::=--force-confdef \
+        -o Dpkg::Options::=--force-confold; then
+        echo "警告: 依赖收尾阶段失败，请手动执行: apt-get -f install" >&2
+    fi
+
+    # DKMS 单独跑：成功则补 initramfs，失败只警告。
+    dkms_build_for "$XANMOD_RELEASE" || true
+
+    if command -v update-grub >/dev/null 2>&1; then
+        echo
+        echo "正在更新 GRUB 菜单..."
+        update-grub || true
+    fi
+
+    # dpkg 因 DKMS 失败会留下半配置状态，这里再修一次。
+    if dpkg-query -W -f='${Status}' "linux-image-$XANMOD_RELEASE" 2>/dev/null \
+        | grep -q 'not-installed\|half-configured\|unpacked'; then
+        echo "修正包状态: dpkg --configure -a"
+        DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true
+    fi
+
+    print_installed_kernels
+
+    echo
+    if [ -f "/boot/vmlinuz-$XANMOD_RELEASE" ]; then
+        echo "已生成启动镜像: /boot/vmlinuz-$XANMOD_RELEASE"
+    else
+        echo "警告: 没找到 /boot/vmlinuz-$XANMOD_RELEASE，请检查 /boot 空间和 dpkg 输出。" >&2
+    fi
+    echo "安装完成。需要重启才会使用新内核: $XANMOD_RELEASE"
+    echo "如果新内核起不来，重启时在 GRUB 菜单里选回原来的 Debian 内核即可。"
+    if confirm "现在把下次启动切成 $XANMOD_RELEASE 吗?" "n"; then
+        xm_tmp="$(mktemp)"
+        trap 'rm -f "$xm_tmp"' EXIT INT TERM
+        switch_boot_kernel "$xm_tmp"
+    else
+        echo "未修改启动项。"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# DKMS 隔离
+# /etc/kernel/postinst.d/dkms 只要有一个树外模块在新内核上编译失败（zfs/nvidia/
+# vbox 等最常见），钩子就返回非零，dpkg 会把整个 linux-image 判为失败，
+# 即使 vmlinuz / initrd / grub 已经全部生成。这里把钩子暂时移开：
+# 内核照装，模块单独报告。
+DKMS_HOOKS_MOVED=""
+
+disable_dkms_hooks() {
+    DKMS_HOOKS_MOVED=""
+    dk_rc=0
+    for dk_hook in /etc/kernel/postinst.d/dkms /etc/kernel/postrm.d/dkms; do
+        [ -f "$dk_hook" ] || continue
+        mv "$dk_hook" "$dk_hook.cker-skip" 2>/dev/null || { dk_rc=1; continue; }
+        DKMS_HOOKS_MOVED="$DKMS_HOOKS_MOVED $dk_hook"
+        echo "  已暂时跳过 DKMS 钩子: $dk_hook"
+    done
+    return 0
+}
+
+restore_dkms_hooks() {
+    for dk_hook in $DKMS_HOOKS_MOVED; do
+        mv "$dk_hook.cker-skip" "$dk_hook" 2>/dev/null || true
+    done
+    DKMS_HOOKS_MOVED=""
+    return 0
+}
+
+# 内核装好后再单独编 DKMS 模块；失败只警告，不影响内核可用性。
+dkms_build_for() {
+    dk_kernel="$1"
+    if ! command -v dkms >/dev/null 2>&1; then
+        return 0
+    fi
+
+    echo
+    echo "为 $dk_kernel 编译 DKMS 树外模块（失败不影响内核本身）..."
+    # 注意：不能直接 dkms | sed，管道会吞掉 dkms 的退出码。
+    dk_log="$(mktemp)"
+    dk_ok=1
+    if ! dkms autoinstall -k "$dk_kernel" > "$dk_log" 2>&1; then
+        dk_ok=0
+    fi
+    sed 's/^/  /' "$dk_log"
+    rm -f "$dk_log"
+    if [ "$dk_ok" -eq 1 ]; then
+        echo "DKMS: 全部模块处理完毕。"
+        if command -v update-initramfs >/dev/null 2>&1; then
+            update-initramfs -u -k "$dk_kernel" >/dev/null 2>&1 || true
+        fi
+        return 0
+    fi
+
+    echo >&2
+    echo "警告: 部分 DKMS 模块在 $dk_kernel 上编译失败，这很可能就是原报错的原因。" >&2
+    dkms status 2>/dev/null | grep -F "$dk_kernel" | grep -vi 'installed' | sed 's/^/  /' >&2 || true
+    echo "  日志: /var/lib/dkms/<模块>/<版本>/build/make.log" >&2
+    echo "  处理: dkms remove <模块>/<版本> -k $dk_kernel   或者改用官方内核、" >&2
+    echo "        或先把不需要的模块卸掉（例如 zfs-dkms / nvidia-dkms / virtualbox）" >&2
+    echo "  内核本身已经装好，可以先不管这些模块，它们不会随新内核加载。" >&2
+    return 1
+}
+
 drop_boot_purge() {
     if [ ! -f /etc/systemd/system/cker-purge-after-reboot.service ] && [ ! -f /var/lib/cker/purge-after-reboot ]; then
         return 0
@@ -640,11 +939,19 @@ main() {
     echo "检测到内核类型: $flavour"
     print_installed_kernels
 
+    case "${1:-}" in
+        --xanmod|xanmod)
+            install_xanmod_kernel || exit 1
+            exit 0
+            ;;
+    esac
+
     if [ $# -eq 0 ]; then
         while true; do
             echo
-            echo "1) 安装或更换内核"
+            echo "1) 安装或更换 Debian 源内核"
             echo "2) 选择删除内核包，并切换启动内核"
+            echo "3) 安装 XanMod $XANMOD_RELEASE 内核（.deb）"
             echo "0) 退出"
             printf "请选择: "
             read -r choice || exit 0
@@ -663,6 +970,9 @@ main() {
                     fi
                     switch_boot_kernel "$tmp_old"
                     exit 0
+                    ;;
+                3)
+                    install_xanmod_kernel && exit 0
                     ;;
                 *) echo "无效选择" ;;
             esac
